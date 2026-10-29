@@ -35,6 +35,26 @@ import zlib
 from stm_audio_bootloader import audio_stream_writer
 
 
+# SWN-specific: the flash sector boundaries the audio bootloader actually
+# writes into (bl_utils.c's write_flash_page() only erases when the
+# destination address is exactly one of these -- see src/flash.c's
+# FLASH_SECTOR_ADDRESSES, and bootloader.cc's kStartReceiveAddress for the
+# 0x08010000 start). Most pages are NOT erase boundaries (this image's
+# sectors are 32KB/32KB/128KB/256KB/256KB against a 16KB page size), so
+# they only need a plain-word-program margin, not a full sector-erase
+# margin -- see code()'s sector_addresses/sector_blank_duration below.
+SWN_FLASH_START_ADDRESS = 0x08010000
+SWN_FLASH_SECTOR_ADDRESSES = [
+    0x08010000,
+    0x08018000,
+    0x08020000,
+    0x08040000,
+    0x08080000,
+    0x080C0000,
+    0x08100000,
+]
+
+
 class FskEncoder(object):
   
   def __init__(
@@ -93,23 +113,39 @@ class FskEncoder(object):
     
     return self._encode(symbol_stream)
 
-  def code(self, data, page_size=1024, blank_duration=0.06):
+  def code(self, data, page_size=1024, blank_duration=0.06,
+           start_address=None, sector_addresses=None,
+           sector_blank_duration=None):
+    """blank_duration follows every page, UNLESS start_address and
+    sector_addresses are both given: then a page landing exactly on one
+    of sector_addresses (a real flash-sector-erase boundary) gets
+    sector_blank_duration instead of blank_duration. A plain word-program
+    of one page is fast (no erase involved), so only the boundary pages
+    need the larger, erase-covering margin -- see SWN_FLASH_SECTOR_ADDRESSES
+    above for where this project's real boundaries are."""
     yield numpy.zeros((1 * self._sr, 1)).ravel()
     yield self._code_blank(1.0)
     if len(data) % page_size != 0:
       tail = page_size - (len(data) % page_size)
       data += b'\xff' * tail
-    
+
     offset = 0
     remaining_bytes = len(data)
     num_packets_written = 0
+    page_index = 0
     while remaining_bytes:
       size = min(remaining_bytes, self._packet_size)
       yield self._code_packet(data[offset:offset+size])
       num_packets_written += 1
       if num_packets_written == page_size / self._packet_size:
-        yield self._code_blank(blank_duration)
+        page_blank = blank_duration
+        if start_address is not None and sector_addresses is not None:
+          page_address = start_address + page_index * page_size
+          if page_address in sector_addresses:
+            page_blank = sector_blank_duration
+        yield self._code_blank(page_blank)
         num_packets_written = 0
+        page_index += 1
       remaining_bytes -= size
       offset += size
     yield self._code_blank(3.5)
@@ -165,7 +201,16 @@ def main():
       dest='blank_duration',
       type='int',
       default=60,
-      help='Duration of the blank between pages, in ms')
+      help='Duration of the blank after a plain (non-erasing) page, in ms')
+  parser.add_option(
+      '-e',
+      '--sector_blank_duration',
+      dest='sector_blank_duration',
+      type='int',
+      default=1800,
+      help='Duration of the blank after a page that lands on a real flash '
+           'sector-erase boundary (SWN_FLASH_SECTOR_ADDRESSES), in ms -- '
+           'needs to safely cover a full sector erase, not just a word-program')
   parser.add_option(
       '-o',
       '--output_file',
@@ -203,7 +248,12 @@ def main():
       1)
 
   blank_duration = options.blank_duration * 0.001
-  for block in encoder.code(data, options.page_size, blank_duration):
+  sector_blank_duration = options.sector_blank_duration * 0.001
+  for block in encoder.code(
+      data, options.page_size, blank_duration,
+      start_address=SWN_FLASH_START_ADDRESS,
+      sector_addresses=SWN_FLASH_SECTOR_ADDRESSES,
+      sector_blank_duration=sector_blank_duration):
     if len(block):
       writer.append(block)
   writer.close()

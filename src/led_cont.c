@@ -34,6 +34,7 @@
 #include "params_update.h"
 #include "params_lfo.h"
 #include "params_lfo_period.h"
+#include <math.h>
 #include "gpio_pins.h"
 #include "flash_params.h"
 #include "analog_conditioning.h"
@@ -46,6 +47,7 @@
 #include "ui_modes.h"
 #include "key_combos.h"
 #include "drum_ui.h"
+#include "drum_repeat.h"
 #include "drum_preset.h"
 
 #include "drivers/leds_pwm.h"
@@ -85,6 +87,9 @@ extern const uint8_t	led_button_map[NUM_BUTTONS];
 extern const uint8_t	led_rotary_map[NUM_LED_ROTARIES];
 extern const uint8_t 	ledstring_map[NUM_CHANNELS+1];
 extern const uint8_t 	led_outring_map[NUM_LED_OUTRING];
+static enum ledColors drum_engine_color(void);
+static void draw_drum_pattern(uint8_t show_cursor);
+static void display_drum_repeat(void);
 extern const uint8_t 	led_inring_map[NUM_LED_INRING];
 
 const uint8_t OCT_OUTRING_MAP[NUM_LED_OUTRING] 		    	= { 9, 10, 11, 12, 13, 14, 15, 16, 17, 0, 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -363,9 +368,6 @@ void update_button_leds(void){
 						}
 						set_rgb_color_brightness(&led_cont.button[i], color, brightness);
 					}
-					else if ( led_cont.ongoing_display == ONGOING_DISPLAY_SELBUS ) {
-						//nothing
-					}
 				}
 
 				else if (drum_global_edit_mode) {
@@ -392,20 +394,14 @@ void update_button_leds(void){
 			//LFO buttons:
 			else
 			{
-				if (led_cont.ongoing_display == ONGOING_DISPLAY_SELBUS) {
-					color = (system_settings.selbus_can_recall == SELBUS_RECALL_ENABLED) ? ledc_MED_GREEN : ledc_DIM_GREEN;
-					set_rgb_color(&led_cont.button[butm_LFOVCA_BUTTON], color);
-					color = (system_settings.selbus_can_save == SELBUS_SAVE_ENABLED) ? ledc_MED_RED : ledc_DIM_RED;
-					set_rgb_color(&led_cont.button[butm_LFOMODE_BUTTON], color);
-				}
-				else if (i == butm_LFOVCA_BUTTON) {
+				if (i == butm_LFOVCA_BUTTON) {
 					/* This button doubles as the pattern-engine toggle
 					 * (read_pattern_engine_button() in drum_ui.c), so its
 					 * own LED is the natural place for a steady reminder
 					 * of which mode is active -- same palette as the
 					 * brief whole-ring flash on the moment it's pressed
 					 * (see display_drum_engine()). */
-					set_rgb_color(&led_cont.button[i], (drum_pattern_engine == PATTERN_ENGINE_GRIDS) ? ledc_GOLD : ledc_AQUA);
+					set_rgb_color(&led_cont.button[i], drum_engine_color());
 				}
 				else
 				{
@@ -616,7 +612,11 @@ void calculate_lfocv_led(void)
 		set_rgb_color(&led_cont.array[GLO_CLK], ledc_CORAL);
 	}
 
-	if (lfos.cycle_pos[GLO_CLK] < 0.5)
+	/* This LED sits next to the LFO CV jack, which is the pattern reset
+	 * input on the drum station -- so it flashes on each reset rather
+	 * than blinking with the clock (the blue CLK IN LED already does
+	 * that, and goes dark when the clock stops). */
+	if (drum_ui_reset_led())
 		led_cont.array[GLO_CLK].brightness = F_MAX_BRIGHTNESS;
 	else
 		led_cont.array[GLO_CLK].brightness = 0;
@@ -715,10 +715,31 @@ void calculate_led_ring(void){
 				display_drum_automation_target();
 				break;
 
+			case ONGOING_DISPLAY_DRUM_STEP_EDIT:
+				draw_drum_pattern(1);
+				break;
+
+			case ONGOING_DISPLAY_DRUM_REPEAT:
+				display_drum_repeat();
+				break;
+
 			default:
 				display_drum_pattern();
 				break;
 		}
+	}
+}
+
+/* Pattern-mode colour: aqua (the colour the euclidean ring already
+ * uses) for euclidean, gold for Grids, purple for Turing. Shared by
+ * the mode button's steady LED, display_drum_engine()'s flash, and the
+ * pattern ring itself. */
+static enum ledColors drum_engine_color(void)
+{
+	switch (drum_pattern_engine) {
+		case PATTERN_ENGINE_GRIDS:	return ledc_GOLD;
+		case PATTERN_ENGINE_TURING:	return ledc_PURPLE;
+		default:					return ledc_AQUA;
 	}
 }
 
@@ -728,10 +749,69 @@ void calculate_led_ring(void){
  * the ring).  Active steps lit dim, playhead bright.  Inner ring = one
  * LED per channel, lit while that channel is flashing from a hit.
  * In Grids mode a Grids-driven channel gets its own outer-ring view
- * instead (32 steps mapped proportionally onto the 18 LEDs); Crash/
- * Other, which have no Grids data, keep the euclidean view in both
- * modes. */
+ * instead: the 32-step map doesn't fit the 18-LED ring, so it shows
+ * whichever half (steps 0-15 or 16-31) the playhead is in, one step
+ * per LED on the first 16 of the ring, same layout as a 16-step
+ * euclidean pattern, flipping to the other half as the playhead
+ * crosses over. Each is lit if it will actually fire at the channel's current
+ * density (and this lap's chaos perturbation), brighter if it's an
+ * accent. Crash/Other, which have no Grids data, keep the euclidean
+ * view in both modes. */
 void display_drum_pattern(void)
+{
+	draw_drum_pattern(0);
+}
+
+/* Beat repeat, while held (see read_beat_repeat() in drum_ui.c): the lit
+ * arc's length shows the division -- the whole ring for 1/2 down to a
+ * single LED for 1/64 -- and a bright dot runs round the arc once per
+ * repeat, so both the slice length and the stutter rate are visible. */
+static const uint8_t kRepeatArcLeds[DRUM_REPEAT_NUM_DIVS] = { 18, 14, 10, 6, 3, 1 };
+
+static void display_drum_repeat(void)
+{
+	int8_t div = drum_repeat_active_div();
+	uint8_t i;
+
+	for (i = 0; i < NUM_LED_OUTRING; i++) {
+		uint8_t j = rotate_origin(i, NUM_LED_OUTRING);
+		float bri = 0.0f;
+		enum ledColors color = ledc_CORAL;
+
+		if (div >= 0 && i < kRepeatArcLeds[div]) {
+			uint8_t dot = (uint8_t)(drum_repeat_phase() * (float)kRepeatArcLeds[div]);
+			if (i == dot) {
+				bri = F_MAX_BRIGHTNESS;
+				color = ledc_WHITE;
+			} else {
+				bri = F_MAX_BRIGHTNESS * 0.3f;
+			}
+		}
+		set_rgb_color_brightness(&led_cont.outring[j], color, bri);
+	}
+
+	for (i = 0; i < NUM_LED_INRING; i++)
+		set_rgb_color_brightness(&led_cont.inring[rotate_origin(i, NUM_LED_INRING)], ledc_CORAL, 0.0f);
+}
+
+void start_ongoing_display_drum_repeat(void)
+{
+	led_cont.ongoing_display = ONGOING_DISPLAY_DRUM_REPEAT;
+	led_cont.ongoing_timeout = 150;	/* re-armed every main-loop pass while held */
+}
+
+void start_ongoing_display_drum_step_edit(uint16_t timeout_ms)
+{
+	led_cont.ongoing_display = ONGOING_DISPLAY_DRUM_STEP_EDIT;
+	led_cont.ongoing_timeout = timeout_ms;
+}
+
+/* The pattern view itself; `show_cursor` adds the browse encoder's red
+ * step-edit cursor (see read_pattern_encoder() in drum_ui.c) on top.
+ * Manually edited euclidean steps are marked either way: forced-on
+ * steps yellow, forced-off steps dim red, so edits stay visible once
+ * the cursor fades. */
+static void draw_drum_pattern(uint8_t show_cursor)
 {
 	const EuclidChannelState *e = &drum_chan[drum_selected_chan].euclid;
 	int8_t grids_part = (drum_pattern_engine == PATTERN_ENGINE_GRIDS)
@@ -743,20 +823,24 @@ void display_drum_pattern(void)
 		float bri = 0.0f;
 		enum ledColors color = ledc_AQUA;
 
-		/* Grids' 32 steps don't fit the 18-LED ring one-per-step, so
-		 * each LED stands for the step it lands on proportionally,
-		 * with brightness from that step's interpolated level rather
-		 * than a binary on/off. */
 		if (grids_part >= 0) {
-			uint8_t step = (uint8_t)((uint16_t)i * GRIDS_NUM_STEPS / NUM_LED_OUTRING);
-			uint8_t playhead = (uint8_t)((uint16_t)grids_state.step * NUM_LED_OUTRING / GRIDS_NUM_STEPS);
+			if (i < GRIDS_NUM_STEPS / 2) {
+				uint8_t step = (uint8_t)((grids_state.step & (GRIDS_NUM_STEPS / 2)) + i);
+				const o_drum_chan *d = &drum_chan[drum_selected_chan];
+				uint8_t chaos = (uint8_t)((uint16_t)pattern_chaos * d->density / 255u);
+				uint8_t level = 0;
 
-			if (i == playhead) {
-				bri = F_MAX_BRIGHTNESS;
-				color = ledc_WHITE;
-			} else {
-				uint8_t level = grids_read_map((uint8_t)grids_part, step, grids_x, grids_y);
-				bri = F_MAX_BRIGHTNESS * (0.02f + 0.23f * (level / 255.0f));
+				if (step == grids_state.step) {
+					bri = F_MAX_BRIGHTNESS;
+					color = ledc_WHITE;
+				} else if (grids_step_active(&grids_state, (uint8_t)grids_part, step,
+				                             grids_x_eff, grids_y_eff, d->density, chaos, &level)) {
+					bri = F_MAX_BRIGHTNESS * ((level > GRIDS_ACCENT_LEVEL) ? 0.5f : 0.2f);
+					color = ledc_GOLD;
+				} else {
+					bri = F_MAX_BRIGHTNESS * 0.02f;
+					color = ledc_GOLD;
+				}
 			}
 
 			set_rgb_color_brightness(&led_cont.outring[j], color, bri);
@@ -764,10 +848,38 @@ void display_drum_pattern(void)
 		}
 
 		if (i < e->n) {
-			if (i == e->current_step) {
+			int edit = euclid_step_edit(e, i);
+			uint8_t plays = drum_chan_step_plays(drum_selected_chan, i);
+			uint8_t turing = (drum_pattern_engine == PATTERN_ENGINE_TURING);
+
+			if (turing)
+				color = ledc_PURPLE;
+
+			if (show_cursor && i == drum_ui_step_edit_cursor()) {
+				/* Bright when the step under the cursor plays (whether
+				 * generated or forced on), dim when it's silent -- so
+				 * a push visibly flips it. */
+				bri = F_MAX_BRIGHTNESS * (plays ? 1.0f : 0.2f);
+				color = ledc_RED;
+			} else if (i == e->current_step) {
 				bri = F_MAX_BRIGHTNESS;
 				color = ledc_WHITE;
-			} else if (euclid_step_active(e, i)) {
+			} else if (edit > 0) {
+				bri = F_MAX_BRIGHTNESS * 0.35f;
+				color = ledc_YELLOW;
+			} else if (edit < 0) {
+				bri = F_MAX_BRIGHTNESS * 0.08f;
+				color = ledc_RED;
+			} else if (plays && turing) {
+				/* Turing: brightness = how far under the threshold the
+				 * step's value sits, i.e. how strong it is -- the
+				 * brightest are the accents, the faintest the first to
+				 * drop out as the slider comes down. */
+				const o_drum_chan *d = &drum_chan[drum_selected_chan];
+				float t = (float)drum_tm_threshold(d);
+				float v = drum_tm_effective(d, i);
+				bri = F_MAX_BRIGHTNESS * (0.06f + 0.44f * (1.0f - v / t));
+			} else if (plays) {
 				bri = F_MAX_BRIGHTNESS * 0.25f;
 			} else {
 				bri = F_MAX_BRIGHTNESS * 0.02f;
@@ -788,6 +900,47 @@ void display_drum_pattern(void)
 	}
 }
 
+/* Clock divide/multiply, centred on unity: the two LEDs either side of
+ * 12 o'clock (logical 17 and 0 -- the ring's origin is just clockwise
+ * of the top) are always lit and mark 1:1. Each divide step lights one
+ * more LED counter-clockwise from there (/2, /3, /4 ...), each multiply
+ * step one more clockwise (x2, x3, x4 ...), one LED per step of the
+ * LFO_DIVMULTS table. Each side has 8 LEDs, which covers /2../16 and
+ * x2..x12 (see LFO_DIVMULTS); anything further out keeps its side fully
+ * lit with the outermost LED shown white. */
+#define DRUM_RATE_LEDS_PER_SIDE	((NUM_LED_OUTRING - 2) / 2)
+
+static void display_drum_clock_rate(float divmult_id)
+{
+	int32_t steps = (int32_t)lroundf(divmult_id) - LFO_UNITY_DIVMULT_ID;
+	int32_t lit   = (steps < 0) ? -steps : steps;
+	uint8_t beyond = (lit > DRUM_RATE_LEDS_PER_SIDE);
+	if (beyond)
+		lit = DRUM_RATE_LEDS_PER_SIDE;
+
+	for (uint8_t i = 0; i < NUM_LED_OUTRING; i++) {
+		/* Distance from the top pair: 0 for logical 17/0, then 1, 2, ...
+		 * going away from the top on that LED's own side. */
+		uint8_t cw_side = (i < NUM_LED_OUTRING / 2);
+		int32_t dist = cw_side ? i : (NUM_LED_OUTRING - 1 - i);
+		float bri = 0.0f;
+		enum ledColors color = ledc_MED_GREEN;
+
+		if (dist == 0) {
+			bri = F_MAX_BRIGHTNESS;
+		} else if (dist <= lit && ((steps > 0) == cw_side)) {
+			bri = F_MAX_BRIGHTNESS;
+			if (beyond && dist == lit)
+				color = ledc_WHITE;
+		}
+
+		set_rgb_color_brightness(&led_cont.outring[rotate_origin(i, NUM_LED_OUTRING)], color, bri);
+	}
+
+	for (uint8_t i = 0; i < NUM_LED_INRING; i++)
+		set_rgb_color_brightness(&led_cont.inring[rotate_origin(i, NUM_LED_INRING)], ledc_MED_GREEN, 0.0f);
+}
+
 /* Outer ring bar-graph for whichever of filter/decay/other is being
  * turned: floor(value*18) LEDs solid, the next one partially lit for
  * sub-step resolution, colour-coded per param so Depth/Latitude/
@@ -803,31 +956,28 @@ void display_drum_param(void)
 		case DRUM_PARAM_DISP_DECAY: value = d->decay; color = ledc_YELLOW; break;
 		case DRUM_PARAM_DISP_OTHER: value = d->other; color = ledc_PURPLE; break;
 		case DRUM_PARAM_DISP_SPEED:
-			/* clock_divmult_id ranges LFO_MIN_DIVMULT_ID..LFO_MAX_DIVMULT_ID,
-			 * not 0..1 like the other three -- normalize it so the same
-			 * bar-graph code works unchanged. Unity (LFO_UNITY_DIVMULT_ID)
-			 * lands well left of center since the multiply range above it
-			 * is much wider than the divide range below it. Grids mode
-			 * shows the one shared rate instead of the selected channel's
-			 * own (which isn't what's actually being turned there) --
-			 * except for channels E/F, which have no Grids data and keep
-			 * turning their own rate even in Grids mode (see
-			 * kChanGridsPart / drum_chan_grids_part()). */
+			/* Centred on unity rather than a 0..1 bar -- see
+			 * display_drum_clock_rate(). Grids mode shows the one shared
+			 * rate instead of the selected channel's own (which isn't
+			 * what's actually being turned there) -- except for channels
+			 * E/F, which have no Grids data and keep turning their own
+			 * rate even in Grids mode (see kChanGridsPart /
+			 * drum_chan_grids_part()). */
 			{
 				uint8_t chan_grids_driven = (drum_pattern_engine == PATTERN_ENGINE_GRIDS)
 				                          && (drum_chan_grids_part(drum_selected_chan) >= 0);
-				float divmult_id = chan_grids_driven
-				                  ? grids_clock_divmult_id : d->clock_divmult_id;
-				value = (divmult_id - LFO_MIN_DIVMULT_ID) / (float)(LFO_MAX_DIVMULT_ID - LFO_MIN_DIVMULT_ID);
+				display_drum_clock_rate(chan_grids_driven ? grids_clock_divmult_id : d->clock_divmult_id);
 			}
-			color = ledc_MED_GREEN;
-			break;
+			return;
 		case DRUM_PARAM_DISP_HUMANIZE: value = d->humanize; color = ledc_CORAL; break;
 		case DRUM_PARAM_DISP_GHOST:  value = d->ghost_amount;      color = ledc_LIGHT_GREEN; break;
 		case DRUM_PARAM_DISP_CHAOS:
 			/* Grids has one shared chaos; Euclid's is per-channel --
 			 * see chaos_amount's doc comment in drum_ui.h. */
-			value = (float)((drum_pattern_engine == PATTERN_ENGINE_GRIDS) ? pattern_chaos : d->chaos_amount) / 255.0f;
+			if (drum_pattern_engine == PATTERN_ENGINE_TURING)
+				value = d->tm_freedom;		/* freedom, in Turing mode */
+			else
+				value = (float)((drum_pattern_engine == PATTERN_ENGINE_GRIDS) ? pattern_chaos : d->chaos_amount) / 255.0f;
 			color = ledc_RED;
 			break;
 		case DRUM_PARAM_DISP_FILTER_RANDOM: value = d->filter_random; color = ledc_DEEP_BLUE;  break;
@@ -835,6 +985,7 @@ void display_drum_param(void)
 		case DRUM_PARAM_DISP_OTHER_RANDOM:  value = d->other_random;  color = ledc_BRIGHTPINK; break;
 		case DRUM_PARAM_DISP_GRIDS_X:     value = (float)grids_x     / 255.0f; color = ledc_BLUE;   break;
 		case DRUM_PARAM_DISP_GRIDS_Y:     value = (float)grids_y     / 255.0f; color = ledc_FUSHIA;  break;
+		case DRUM_PARAM_DISP_CHANGE:      value = d->tm_change;                color = ledc_PINK;    break;
 		default:                    value = d->filter; color = ledc_AQUA;  break;
 	}
 
@@ -909,14 +1060,12 @@ void start_ongoing_display_drum_preset(enum drumPresetDisplay activity)
 	led_cont.ongoing_timeout              = DRUM_PRESET_DISPLAY_TIMER_LIMIT;
 }
 
-/* Brief whole-ring flash confirming the kit-wide pattern algorithm just
- * changed: aqua (the colour the euclidean ring already uses) for
- * euclidean, gold for Grids. No parameter to read off it -- it exists
- * purely so a press of an otherwise silent button is visibly
- * acknowledged. */
+/* Brief whole-ring flash confirming the kit-wide pattern mode just
+ * changed. No parameter to read off it -- it exists purely so a press
+ * of an otherwise silent button is visibly acknowledged. */
 void display_drum_engine(void)
 {
-	enum ledColors color = (drum_pattern_engine == PATTERN_ENGINE_GRIDS) ? ledc_GOLD : ledc_AQUA;
+	enum ledColors color = drum_engine_color();
 	uint8_t i;
 
 	for (i = 0; i < NUM_LED_OUTRING; i++)
@@ -952,6 +1101,7 @@ static const enum ledColors kDrumParamColor[NUM_DRUM_PARAMS] = {
 	ledc_BLUE,		/* DRUM_PARAM_DENSITY */
 	ledc_FUSHIA,	/* DRUM_PARAM_ROTATION */
 	ledc_MED_BLUE,	/* DRUM_PARAM_STEPS */
+	ledc_PINK,		/* DRUM_PARAM_CHANGE */
 };
 
 /* Actually flashes (on/off, via led_cont.flash_state -- the same
@@ -1031,6 +1181,10 @@ void display_drum_voice(void)
 		ledc_MED_GREEN,	/* DRUM_ENGINE_CHIP */
 		ledc_CORAL,		/* DRUM_ENGINE_ROLLER */
 		ledc_AQUA,		/* DRUM_ENGINE_PLAITS */
+		ledc_GOLD,		/* DRUM_ENGINE_PHISEM */
+		ledc_WHITE,		/* DRUM_ENGINE_CAPTURE */
+		ledc_FUSHIA,	/* DRUM_ENGINE_MODAL */
+		ledc_PURPLE,	/* DRUM_ENGINE_FM */
 	};
 	DrumVoiceEngine engine = drum_voice_engine_of(drum_chan[drum_selected_chan].ops);
 	enum ledColors color = kEngineColor[engine];
@@ -1684,9 +1838,6 @@ void update_ongoing_display_timers(void){
 	else if ((led_cont.ongoing_display == ONGOING_DISPLAY_GLOBRIGHT) && rotary_released(rotm_PRESET))
 		tick_down = 1;
 	
-	else if (led_cont.ongoing_display == ONGOING_DISPLAY_SELBUS)
-		tick_down = 1;
-
 	else if (led_cont.ongoing_display == ONGOING_DISPLAY_UNISON && !rotary_pressed(rotm_TRANSPOSE))
 		tick_down = 1;
 
@@ -1718,6 +1869,17 @@ void update_ongoing_display_timers(void){
 
 	/* Same one-shot idiom for the automation-target-routing flash. */
 	else if (led_cont.ongoing_display == ONGOING_DISPLAY_DRUM_AUTOMATION_TARGET)
+		tick_down = 1;
+
+	/* Step-edit cursor: every turn/push re-arms it, and it holds while
+	 * the encoder is pushed (a long push clears edits, so the cursor
+	 * shouldn't vanish mid-press); otherwise it fades on its own. */
+	else if (led_cont.ongoing_display == ONGOING_DISPLAY_DRUM_STEP_EDIT && !rotary_pressed(rotm_WAVETABLE))
+		tick_down = 1;
+
+	/* Beat repeat re-arms this every main-loop pass while held, so it
+	 * just needs to time out shortly after release. */
+	else if (led_cont.ongoing_display == ONGOING_DISPLAY_DRUM_REPEAT)
 		tick_down = 1;
 
 	if (!tick_down)
@@ -1811,11 +1973,6 @@ void stop_all_displays(void)
 void start_ongoing_display_sphere_sel(void){
 	led_cont.ongoing_display = ONGOING_DISPLAY_SPHERE_SEL;
 	led_cont.ongoing_timeout = SPHERE_SEL_TIMER_LIMIT;
-}
-
-void start_ongoing_display_selbus(void) {
-	led_cont.ongoing_display = ONGOING_DISPLAY_SELBUS;
-	led_cont.ongoing_timeout = PRESET_TIMER_LIMIT;
 }
 
 void start_ongoing_display_unison(void) {

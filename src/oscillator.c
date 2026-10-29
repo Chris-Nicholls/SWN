@@ -39,6 +39,7 @@
 #include "diag_fsk.h"
 #include "led_cont.h"
 #include "drum_ui.h"
+#include "drum_repeat.h"
 
 extern o_systemSettings	system_settings;
 extern o_led_cont 		led_cont;
@@ -58,8 +59,25 @@ void process_audio_block_codec(int32_t * __restrict__ src, int32_t * __restrict_
 	static float 	prev_level[NUM_CHANNELS] = {0.f};
 	float 			interpolated_level, level_inc;
 
-	/* Per-channel drum render scratch. */
+	/* Stereo widener for the shaker voice specifically (see
+	 * drum_voice_phisem_shaker.c) -- it's mono like every other voice,
+	 * but a hard per-channel pan (see below) would leave it dead center
+	 * with identical L/R content, i.e. no actual stereo field. A short
+	 * fixed delay on R only is enough to decorrelate a broadband noise
+	 * source like this into a believable width without the comb-filter
+	 * coloration a much longer delay would cause; tied to the voice
+	 * itself (not the channel) so it follows the shaker if it's ever
+	 * moved to a different channel. */
+	#define SHAKER_STEREO_DELAY_SAMPLES 14   /* ~0.29ms at 48kHz */
+	static float   shaker_stereo_delay_buf[NUM_CHANNELS][SHAKER_STEREO_DELAY_SAMPLES];
+	static uint8_t shaker_stereo_delay_pos[NUM_CHANNELS];
+
+	/* Per-channel drum render scratch. temp_buffer_r is only written by
+	 * voices that implement render_stereo (see drum_voice.h) -- currently
+	 * just the FM ring, which pans its six operators rather than
+	 * synthesising twice. */
 	float			temp_buffer[MONO_BUFSZ];
+	float			temp_buffer_r[MONO_BUFSZ];
 
 	(void)src;
 
@@ -73,13 +91,27 @@ void process_audio_block_codec(int32_t * __restrict__ src, int32_t * __restrict_
 		 * (see drum_ui_performance_mode()) rides the same ramp for the
 		 * same reason -- a mute toggle is otherwise just as abrupt a
 		 * gain step as an accent is. */
+		/* mix_trim is a per-voice perceptual-loudness correction (K-
+		 * weighted, not raw sample amplitude -- see its own comment in
+		 * drum_voice.h), derived offline in drum_prototype/loudness_survey
+		 * and baked into the registry so every voice in the kit, not just
+		 * whichever one is on this channel today, reads at a consistent
+		 * loudness regardless of how bass- or treble-heavy its spectrum is. */
 		float level = drum_chan[chan].level * drum_chan[chan].accent_gain
-		            * (drum_chan[chan].muted ? 0.0f : 1.0f);
+		            * (drum_chan[chan].muted ? 0.0f : 1.0f)
+		            * drum_voice_mix_trim(drum_chan[chan].ops);
 		level_inc = (level - prev_level[chan]) / MONO_BUFSZ;
 		interpolated_level = prev_level[chan];
 		prev_level[chan] = level;
 
-		drum_render_channel(chan, temp_buffer, MONO_BUFSZ);
+		/* A voice that carries its own stereo image renders straight
+		 * into the L/R pair and skips the parity pan below -- panning a
+		 * self-imaged voice would just squash it back toward one side. */
+		uint8_t is_stereo = (drum_chan[chan].ops && drum_chan[chan].ops->render_stereo);
+		if (is_stereo)
+			drum_render_channel_stereo(chan, temp_buffer, temp_buffer_r, MONO_BUFSZ);
+		else
+			drum_render_channel(chan, temp_buffer, MONO_BUFSZ);
 
 		/* Drums are mono per channel and panned by channel parity so a
 		 * kit spreads across the stereo pair without needing the old
@@ -89,8 +121,10 @@ void process_audio_block_codec(int32_t * __restrict__ src, int32_t * __restrict_
 		 * should sit in the same place in the stereo field. Kick stays
 		 * dead center regardless of parity -- it anchors the kit and
 		 * needs to hit evenly in both ears, not lean to one side. */
+		uint8_t is_shaker = (drum_chan[chan].ops == &drum_voice_phisem_shaker);
 		uint8_t pan_chan = (chan == DRUM_CAT_OPEN_HAT) ? DRUM_CAT_CLOSED_HAT : chan;
-		float pan = (chan == DRUM_CAT_KICK) ? 0.5f : ((pan_chan & 1) ? 0.33f : 0.66f);
+		float pan = (chan == DRUM_CAT_KICK || is_shaker || is_stereo)
+		          ? 0.5f : ((pan_chan & 1) ? 0.33f : 0.66f);
 
 		float g = interpolated_level;
 		const float g_step = level_inc * 4.0f;
@@ -100,8 +134,15 @@ void process_audio_block_codec(int32_t * __restrict__ src, int32_t * __restrict_
 			float gR = g - gL;
 			for (int j = 0; j < 4; j++) {
 				float t = temp_buffer[i_sample + j];
-				output_buffer_evens[i_sample + j] += t * gL;
-				output_buffer_odds [i_sample + j] += t * gR;
+				float tR = is_stereo ? temp_buffer_r[i_sample + j] : t;
+				if (is_shaker) {
+					uint8_t pos = shaker_stereo_delay_pos[chan];
+					tR = shaker_stereo_delay_buf[chan][pos];
+					shaker_stereo_delay_buf[chan][pos] = t;
+					shaker_stereo_delay_pos[chan] = (pos + 1 < SHAKER_STEREO_DELAY_SAMPLES) ? (pos + 1) : 0;
+				}
+				output_buffer_evens[i_sample + j] += t  * gL;
+				output_buffer_odds [i_sample + j] += tR * gR;
 			}
 			g += g_step;
 		}
@@ -128,6 +169,7 @@ void process_audio_block_codec(int32_t * __restrict__ src, int32_t * __restrict_
 	 * pumps against the limiter. */
 	#define DRUM_MIX_MAKEUP_GAIN	1.8f
 	const float dac_scale = system_settings.master_gain * DRUM_MIX_MAKEUP_GAIN * (32768.0f * 4095.0f);
+	int32_t *block_out = dst;
 	for (i_sample = 0; i_sample < MONO_BUFSZ; i_sample++)
 	{
 		outL = (int32_t)(output_buffer_evens[i_sample] * dac_scale);
@@ -140,6 +182,12 @@ void process_audio_block_codec(int32_t * __restrict__ src, int32_t * __restrict_
 			*dst++ = compress(outR);
 		}
 	}
+
+	/* Beat repeat (performance mode) works on the final, limited
+	 * output -- see drum_repeat.h. Skipped while the diagnostic FSK
+	 * stream owns the right channel. */
+	if (!fsk_out_active)
+		drum_repeat_process(block_out, MONO_BUFSZ, audio_isr_start_cycles);
 
 	{
 		uint32_t dur = DWT->CYCCNT - audio_isr_start_cycles;

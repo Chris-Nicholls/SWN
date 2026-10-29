@@ -52,7 +52,6 @@ enum ongoingDisplays{
 	ONGOING_DISPLAY_FX,
 	ONGOING_DISPLAY_SPHERE_SEL,
 	ONGOING_DISPLAY_SPHERE_PLAYEXPORT,
-	ONGOING_DISPLAY_SELBUS,
 	ONGOING_DISPLAY_UNISON,
 	ONGOING_DISPLAY_SOFT_CLIP,
 	ONGOING_DISPLAY_CPU_USAGE,
@@ -62,6 +61,8 @@ enum ongoingDisplays{
 	ONGOING_DISPLAY_DRUM_CV_MODE,
 	ONGOING_DISPLAY_DRUM_VOICE,
 	ONGOING_DISPLAY_DRUM_AUTOMATION_TARGET,
+	ONGOING_DISPLAY_DRUM_STEP_EDIT,
+	ONGOING_DISPLAY_DRUM_REPEAT,
 
 	NUM_ONGOING_DISPLAYS
 };
@@ -81,6 +82,7 @@ enum drumParamDisplay{
 	DRUM_PARAM_DISP_OTHER_RANDOM,	// rotm_LONGITUDE push+turn (sec_WTSEL_SPREAD)
 	DRUM_PARAM_DISP_GRIDS_X,	// browse-encoder turn, Grids mode
 	DRUM_PARAM_DISP_GRIDS_Y,	// browse-encoder push+turn, Grids mode
+	DRUM_PARAM_DISP_CHANGE,		// rotm_LFOSPEED turn, Turing mode -- tm_change
 };
 
 /* What display_drum_preset() is showing right now; stored in
@@ -145,6 +147,8 @@ void 		display_wtpos_inring(void);
 void 		flash_wt_lock(void);
 void 		display_wt_pos(void);
 void 		display_drum_pattern(void);
+void 		start_ongoing_display_drum_step_edit(uint16_t timeout_ms);
+void 		start_ongoing_display_drum_repeat(void);
 void 		display_drum_param(void);
 void 		start_ongoing_display_drum_param(enum drumParamDisplay which);
 void 		display_drum_preset(void);
@@ -186,7 +190,6 @@ void 		start_ongoing_display_globright(void);
 void 		start_ongoing_display_fx(void);
 void		start_ongoing_display_sphere_sel(void);
 void 		start_ongoing_display_sphere_play_export(void);
-void 		start_ongoing_display_selbus(void);
 void		start_ongoing_display_soft_clip(void);
 void 		start_ongoing_display_unison(void);
 void 		start_ongoing_display_cpu_usage(void);

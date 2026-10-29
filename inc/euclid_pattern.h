@@ -52,6 +52,16 @@ typedef struct o_euclid_channel_state {
     int         rotation;           /* rotation offset, 0..n-1 */
     int         current_step;       /* 0..n-1 */
     uint32_t    pattern;            /* bit i set => step i is active (bit 0 = step 0) */
+
+    /* Manual step edits, layered on top of the generated pattern: a
+     * force_on step always plays, a force_off step never does, whatever
+     * k/rotation generate there. Indexed in the pattern's own
+     * (pre-rotation) step space, so edits rotate along with the pattern,
+     * and by step number, so changing n hides edits past the new end
+     * rather than erasing them -- they come back if n grows again. A
+     * step is never in both masks. */
+    uint32_t    force_on;
+    uint32_t    force_off;
 } EuclidChannelState;
 
 void euclid_init(EuclidChannelState *st);
@@ -61,7 +71,25 @@ void euclid_set_n(EuclidChannelState *st, int n);
 void euclid_set_rotation(EuclidChannelState *st, int rotation);
 
 bool euclid_advance(EuclidChannelState *st);
+
+/* Whether playback step `step` fires, manual edits included. */
 bool euclid_step_active(const EuclidChannelState *st, int step);
+
+/* Flips whether playback step `step` fires. Flipping a step back to
+ * what the generated pattern does there clears its edit entirely
+ * rather than forcing it, so toggling twice always leaves no trace. */
+void euclid_toggle_step(EuclidChannelState *st, int step);
+
+/* Same, but against a caller-supplied "what plays without edits" for
+ * that step rather than this engine's own generated pattern -- for
+ * callers layering the same edits over a different generator. */
+void euclid_toggle_step_over(EuclidChannelState *st, int step, bool generated);
+
+/* Edit state of playback step `step`: +1 forced on, -1 forced off, 0
+ * unedited. */
+int euclid_step_edit(const EuclidChannelState *st, int step);
+
+void euclid_clear_edits(EuclidChannelState *st);
 
 #ifdef __cplusplus
 }

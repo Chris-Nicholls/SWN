@@ -40,10 +40,11 @@ typedef struct o_grids_state {
 
 void grids_init(GridsState *st);
 
-/* Advances to the next step (wrapping at 32); on the wrap back to step 0
- * each part's jitter byte is rerolled, matching Grids' once-per-pattern
- * perturbation rather than a fresh roll on every single step. */
-void grids_advance(GridsState *st);
+/* Moves to `step` (0..31); landing on step 0 rerolls each part's jitter
+ * byte, matching Grids' once-per-pattern perturbation rather than a
+ * fresh roll on every single step. The caller owns the step sequence --
+ * one map step per clock pulse. */
+void grids_set_step(GridsState *st, uint8_t step);
 
 /* Interpolated 0..255 "how strongly does this step want to fire" level.
  * part 0..2, step 0..31, x/y 0..255 anywhere on the 5x5 node map. */

@@ -4,6 +4,7 @@
  * -----------------------------------------------------------------------------
  */
 
+#include <math.h>
 #include <string.h>
 
 #include "drum_ui.h"
@@ -14,18 +15,28 @@
 #include "params_lfo_period.h"
 #include "math_util.h"
 #include "led_cont.h"
+#include "drum_repeat.h"
+#include "params_lfo_clk.h"
+#include <stm32f7xx.h>
 
 extern o_analog	analog[NUM_ANALOG_ELEMENTS];
+
+static uint8_t tm_generated(const o_drum_chan *d, int step);
+static void tm_build_structure(void);
 
 o_drum_chan	drum_chan[NUM_CHANNELS];
 uint8_t		drum_selected_chan = 0;
 uint8_t		drum_global_edit_mode = 0;
 
-enum DrumPatternEngine	drum_pattern_engine = PATTERN_ENGINE_EUCLID;
+enum DrumPatternEngine	drum_pattern_engine = PATTERN_ENGINE_EUCLIDEAN;
 
 GridsState	grids_state;
 uint8_t		grids_x       = 128;
 uint8_t		grids_y       = 128;
+
+/* grids_x/y plus the sphere CV inputs -- see update_grids_xy_cv(). */
+volatile uint8_t	grids_x_eff = 128;
+volatile uint8_t	grids_y_eff = 128;
 uint8_t		pattern_chaos = 0;	/* off by default: the map/pattern alone is already musical */
 
 /* Clock divide/multiply for Grids' one shared stepper -- unlike the
@@ -34,7 +45,6 @@ uint8_t		pattern_chaos = 0;	/* off by default: the map/pattern alone is already 
  * one grids_state.step position rather than having their own. */
 float		grids_clock_divmult_id = LFO_UNITY_DIVMULT_ID;
 float		grids_clock_rate       = 1.0f;
-static float	grids_step_phase       = 0.0f;
 
 /* Counts down in LED-update ticks; non-zero means "this channel just hit"
  * and its button LED is flashed. Written from OSC_TIM, read/decremented
@@ -78,7 +88,7 @@ static uint8_t  held_chan_cv_cleared = 0;
 /* A FINE+press mute toggle queued in performance mode, one per channel.
  * Set here (main loop, read_performance_controls()), consumed and
  * cleared in update_drum_triggers() (OSC_TIM) at the next bar boundary
- * -- same producer/consumer split as pattern_resync_pending below,
+ * -- same producer/consumer split as pattern_realign_pending below,
  * since bar_start is only computed on the OSC_TIM side. */
 static volatile uint8_t mute_toggle_pending[NUM_CHANNELS];
 
@@ -115,8 +125,14 @@ static const DrumVoiceOps *const kMvpKit[NUM_CHANNELS] = {
 	&drum_voice_plaits_snare,		/* DRUM_CAT_SNARE */
 	&drum_voice_plaits_hihat,		/* DRUM_CAT_CLOSED_HAT */
 	&drum_voice_plaits_hihat,		/* DRUM_CAT_OPEN_HAT -- same generator as closed, see the registry's own comment on this pairing */
-	&drum_voice_mpump_rimshot,		/* DRUM_CAT_OTHER (channel E) */
-	&drum_voice_mpump_cowbell,		/* DRUM_CAT_OTHER (channel F) */
+	/* Was mpump_rimshot -- mpump is hidden from selection FOR NOW (see
+	 * voice_engine_hidden()), so defaulting to one here would boot a
+	 * voice the button can't cycle back to once moved away from. Always
+	 * fm_ring regardless of DRUM_VOICE_DISABLE_MPUMP_CHIP_ROLLER now:
+	 * that knob only controls whether mpump/chip/roller compile in at
+	 * all, and fm_ring exists in every build either way. */
+	&drum_voice_fm_ring,			/* DRUM_CAT_OTHER (channel E) */
+	&drum_voice_phisem_shaker,		/* DRUM_CAT_OTHER (channel F) */
 };
 
 /* Factory-default decay, per channel -- every other default is uniform
@@ -129,7 +145,31 @@ static const float kDefaultDecay[NUM_CHANNELS] = {
 	0.15f,	/* Closed HH -- short/tight by default */
 	0.5f,	/* Open HH -- unchanged */
 	0.5f,	/* Other (E) */
-	0.5f,	/* Other (F) */
+	0.0f,	/* Other (F) -- shaker's own default channel; its shortest length is now the default, see drum_voice_phisem_shaker.c */
+};
+
+/* Factory-default filter, per channel -- uniform 1.0 (fully open) for
+ * every voice using the shared lowpass-only drum_shared_filter, except
+ * where the channel's default voice gives 0.5 (not 1.0) a specific
+ * meaning of its own:
+ *   - channel F (the shaker's own default channel): its set_filter
+ *     morphs lowpass -> neutral -> highpass around a center of 0.5, so
+ *     1.0 there would default to a full highpass rather than neutral.
+ *     See drum_voice_phisem_shaker.c.
+ *   - channel E (fm_ring's own default channel): its set_filter sweeps
+ *     a plain lowpass, but NOT linearly -- 0.5 is the exact cutoff the
+ *     patch was auditioned and verified against (8730Hz), with 1.0
+ *     reaching a full octave brighter (18kHz) than what was actually
+ *     tuned. Booting at 1.0 here silently shipped a voice that sounded
+ *     different from the one that was checked. See fm_set_filter() in
+ *     drum_voice_fm_ring.c. */
+static const float kDefaultFilter[NUM_CHANNELS] = {
+	1.0f,	/* Kick */
+	1.0f,	/* Snare */
+	1.0f,	/* Closed HH */
+	1.0f,	/* Open HH */
+	0.5f,	/* Other (E) -- fm_ring, its own auditioned cutoff */
+	0.5f,	/* Other (F) -- shaker, neutral */
 };
 
 /* Channel -> Grids part, a plain table rather than a per-voice lookup:
@@ -157,11 +197,20 @@ static uint8_t chan_is_grids_driven(uint8_t c)
 	return (drum_pattern_engine == PATTERN_ENGINE_GRIDS) && (drum_chan_grids_part(c) >= 0);
 }
 
-#define DRUM_CV_TRIG_THRESHOLD	0.2f
+#define DRUM_CV_TRIG_THRESHOLD	0.2f	/* of the V/oct input's ~0..10.4V range, i.e. ~2V */
+
+/* Trigger height -> velocity for CV-triggered hits: a trigger just over
+ * the threshold plays at DRUM_CV_VEL_MIN_GAIN, rising linearly to full
+ * gain at DRUM_CV_VEL_FULL (~5V) and above -- so ordinary 5V (or 10V)
+ * triggers play at full level exactly as before, and only deliberately
+ * lower triggers come out softer. */
+#define DRUM_CV_VEL_FULL		0.48f	/* ~5V */
+#define DRUM_CV_VEL_MIN_GAIN	0.25f
 #define DRUM_ACCENT_GAIN		1.0f	/* accented hit (Grids level > GRIDS_ACCENT_LEVEL, or Euclid's own downbeat): full loudness */
 #define DRUM_UNACCENT_GAIN		0.6f	/* everything else real: pulled back rather than boosted, so accents can't newly clip */
 #define DRUM_GHOST_GAIN			0.12f	/* extra hit ghost_amount inserts on an otherwise-silent step -- quieter than any real hit */
 #define DRUM_DENSITY_DETENTS	32u		/* slider -> Grids density resolution, see read_channel_sliders() */
+#define DRUM_TM_DENSITY_DETENTS	64u		/* slider -> Turing play threshold resolution */
 #define DRUM_GRIDS_XY_STEP		6		/* encoder clicks are coarse: ~42 turns spans the whole map */
 #define DRUM_CHAOS_STEP			6		/* same coarseness as DRUM_GRIDS_XY_STEP, one shared 0..255 range */
 #define DRUM_PARAM_STEP			0.02f
@@ -196,6 +245,8 @@ static float drum_param_get01(uint8_t c, DrumParamId id)
 		case DRUM_PARAM_HUMANIZE:      return d->humanize;
 		case DRUM_PARAM_GHOST:         return d->ghost_amount;
 		case DRUM_PARAM_CHAOS:
+			if (drum_pattern_engine == PATTERN_ENGINE_TURING)
+				return d->tm_freedom;
 			return (float)(chan_is_grids_driven(c) ? pattern_chaos : d->chaos_amount) / 255.0f;
 		case DRUM_PARAM_SPEED: {
 			float divmult_id = chan_is_grids_driven(c) ? grids_clock_divmult_id : d->clock_divmult_id;
@@ -204,11 +255,15 @@ static float drum_param_get01(uint8_t c, DrumParamId id)
 		case DRUM_PARAM_DENSITY:
 			if (chan_is_grids_driven(c))
 				return (float)d->density / 255.0f;
+			if (drum_pattern_engine == PATTERN_ENGINE_TURING)
+				return (float)d->tm_density / 255.0f;
 			return (d->euclid.n > 0) ? (float)d->euclid.k / (float)d->euclid.n : 0.0f;
 		case DRUM_PARAM_ROTATION:
 			return (d->euclid.n > 0) ? (float)d->euclid.rotation / (float)d->euclid.n : 0.0f;
 		case DRUM_PARAM_STEPS:
 			return (float)(d->euclid.n - 1) / (float)(EUCLID_MAX_STEPS - 1);
+		case DRUM_PARAM_CHANGE:
+			return d->tm_change;
 		default:
 			return 0.0f;
 	}
@@ -264,7 +319,9 @@ static void drum_param_set01(uint8_t c, DrumParamId id, float v01)
 			d->ghost_amount = v01;
 			break;
 		case DRUM_PARAM_CHAOS:
-			if (chan_is_grids_driven(c))
+			if (drum_pattern_engine == PATTERN_ENGINE_TURING)
+				d->tm_freedom = v01;
+			else if (chan_is_grids_driven(c))
 				pattern_chaos = (uint8_t)(v01 * 255.0f);
 			else
 				d->chaos_amount = (uint8_t)(v01 * 255.0f);
@@ -283,6 +340,8 @@ static void drum_param_set01(uint8_t c, DrumParamId id, float v01)
 		case DRUM_PARAM_DENSITY:
 			if (chan_is_grids_driven(c)) {
 				d->density = (uint8_t)(v01 * 255.0f);
+			} else if (drum_pattern_engine == PATTERN_ENGINE_TURING) {
+				d->tm_density = (uint8_t)(v01 * 255.0f);
 			} else {
 				__disable_irq();
 				euclid_set_k(&d->euclid, (int)(v01 * (float)d->euclid.n + 0.5f));
@@ -299,6 +358,9 @@ static void drum_param_set01(uint8_t c, DrumParamId id, float v01)
 			euclid_set_n(&d->euclid, 1 + (int)(v01 * (float)(EUCLID_MAX_STEPS - 1) + 0.5f));
 			__enable_irq();
 			break;
+		case DRUM_PARAM_CHANGE:
+			d->tm_change = v01;
+			break;
 		default:
 			break;
 	}
@@ -312,13 +374,46 @@ static void drum_param_set01(uint8_t c, DrumParamId id, float v01)
  * saved before categories existed), treats it as if positioned just
  * before the first match. Registry is small (tens of entries) and this
  * only runs on an encoder tick, so a linear scan is fine. */
+/* A registry row this channel can actually be given. The state_size test
+ * is the important half: every bind site refuses a voice whose state
+ * doesn't fit (it would otherwise run off the end of o_drum_chan.state
+ * and corrupt the next channel), but refusing it HERE is what keeps the
+ * cycle moving. Filtering only at the bind site left d->ops unchanged on
+ * a refusal, so the next press re-derived the same oversized voice from
+ * the same current one and was refused again -- an absorbing barrier
+ * that made the button appear dead and put every voice after it out of
+ * reach. An oversized voice now simply isn't in the rotation. */
+/* mpump/chip/roller hidden from voice selection FOR NOW -- decluttering
+ * the LFOMODE cycle while the newer families (deluge/plaits/capture/fm
+ * ring) are what's actually being worked on. Deliberately a selection-
+ * time filter, not a registry deletion: the rows stay put (so nothing
+ * about their preset index shifts -- see the registry's own
+ * append-only contract in drum_voice.h) and a kit saved with one of
+ * these voices still loads and plays correctly; you just can't dial
+ * into one fresh via the button while this is in effect. Delete
+ * voice_engine_hidden() (and its use below) to bring them back. */
+static uint8_t voice_engine_hidden(DrumVoiceEngine engine)
+{
+	return engine == DRUM_ENGINE_MPUMP
+	    || engine == DRUM_ENGINE_CHIP
+	    || engine == DRUM_ENGINE_ROLLER;
+}
+
+static uint8_t voice_is_selectable(const DrumVoiceEntry *e, DrumVoiceCategory cat)
+{
+	return e->ops
+	    && e->category == cat
+	    && e->ops->state_size <= DRUM_VOICE_STATE_BYTES
+	    && !voice_engine_hidden(e->engine);
+}
+
 static const DrumVoiceOps *cycle_voice_in_category(DrumVoiceCategory cat, const DrumVoiceOps *current, int step)
 {
 	int count = 0;
 	int cur_pos = -1;
 
 	for (uint8_t i = 0; i < kNumDrumVoices; i++) {
-		if (kDrumVoiceRegistry[i].category != cat)
+		if (!voice_is_selectable(&kDrumVoiceRegistry[i], cat))
 			continue;
 		if (kDrumVoiceRegistry[i].ops == current)
 			cur_pos = count;
@@ -333,7 +428,7 @@ static const DrumVoiceOps *cycle_voice_in_category(DrumVoiceCategory cat, const 
 
 	int seen = 0;
 	for (uint8_t i = 0; i < kNumDrumVoices; i++) {
-		if (kDrumVoiceRegistry[i].category != cat)
+		if (!voice_is_selectable(&kDrumVoiceRegistry[i], cat))
 			continue;
 		if (seen == target_pos)
 			return kDrumVoiceRegistry[i].ops;
@@ -353,6 +448,8 @@ static void push_params(uint8_t chan)
 
 void init_drum_ui(void)
 {
+	tm_build_structure();
+
 	for (uint8_t c = 0; c < NUM_CHANNELS; c++) {
 		o_drum_chan *d = &drum_chan[c];
 
@@ -374,19 +471,33 @@ void init_drum_ui(void)
 		/* Same story as k: overwritten from the slider on the next
 		 * read_channel_sliders() while Grids mode is active. */
 		d->density = 128;
+
+		/* Ghost values must start out spread across 0..255 -- all-zero
+		 * would make every empty step a ghost the moment the knob
+		 * leaves 0. Own xorshift here, since this runs before (and
+		 * apart from) OSC_TIM's humanize_rng. */
+		{
+			static uint32_t seed = 0x6C8E9CF5u;
+			for (uint8_t i = 0; i < sizeof(d->ghost_rand); i++) {
+				seed ^= seed << 13;
+				seed ^= seed >> 17;
+				seed ^= seed << 5;
+				d->ghost_rand[i] = (uint8_t)(seed >> 24);
+			}
+		}
 		d->accent_gain = 1.0f;
+		d->tm_freedom  = 0.5f;
 		d->humanize    = 0.0f;
 		d->fire_delay  = 0;
 
 		d->level  = 0.8f;
 		d->pitch  = 0.0f;
-		d->filter = 1.0f;
+		d->filter = kDefaultFilter[c];
 		d->decay  = kDefaultDecay[c];
 		d->other  = 0.5f;
 
 		d->clock_divmult_id = LFO_UNITY_DIVMULT_ID;
 		d->clock_rate       = calc_divmult_amount(d->clock_divmult_id);
-		d->step_phase       = 0.0f;
 
 		/* Refuse to bind a voice whose state doesn't fit rather than
 		 * silently corrupting the neighbouring channel's state. */
@@ -451,19 +562,82 @@ static int slider_to_level_hysteretic(float slider01, int current, int num_level
  * after a load, a channel's slider is ignored until the user actually
  * moves it back to (approximately) the loaded value, then normal
  * absolute control resumes. Set by drum_preset.c after a load. */
-static uint8_t slider_pickup_pending[NUM_CHANNELS];
+typedef struct {
+	uint8_t	pending;
+	float	best_diff;	/* closest approach this arming, -1 = none yet */
+	float	anchor;		/* slider position when armed, -1 = not read yet */
+} SliderPickup;
+
+static SliderPickup density_pickup[NUM_CHANNELS];
 
 /* Same idea, for performance mode's slider->level takeover instead of
  * a preset load -- see its doc comment further down, next to
  * read_performance_controls(). Declared here, alongside
- * slider_pickup_pending, purely so drum_ui_slider_pickup_pending()
- * below can report either one through the one shared LED. */
-static uint8_t level_pickup_pending[NUM_CHANNELS];
+ * density_pickup, purely so drum_ui_slider_pickup_pending() below can
+ * report either one through the one shared LED. Every slider target
+ * goes through the same arm_slider_pickup()/slider_pickup_still_pending()
+ * below, so they all behave identically. */
+static SliderPickup level_pickup[NUM_CHANNELS];
+
+/* Waiting for an exact crossing can leave a channel stuck in pickup
+ * indefinitely if the slider gets moved the *wrong* way -- e.g. it
+ * starts well below the target and gets pushed further down instead of
+ * up. Tracks each pending channel's closest approach so far (in that
+ * target's own 0..1 fractional units -- slider01 for level, the k or
+ * density fraction for density); once the live distance drifts
+ * DRUM_PICKUP_ABANDON_MARGIN past that closest approach, pickup gives
+ * up and snaps straight to the slider's real position instead of
+ * waiting for a crossing that may never come. */
+#define DRUM_PICKUP_ABANDON_MARGIN	0.12f
+
+/* A pending slider pickup ignores the slider completely -- no crossing,
+ * no abandon -- until it has physically moved more than this (0..1
+ * slider travel) from where it sat when pickup was armed. Without it, a
+ * slider resting still could release pickup on its own: by ADC jitter
+ * across a detent, or just by the encoder turning k/density through
+ * the value the untouched slider happens to read. */
+#define DRUM_PICKUP_MOVE_THRESHOLD	0.03f
+
+/* (Re-)arms a slider pickup from scratch. The closest-approach tracking
+ * must restart too: it's relative to whatever target was pending when
+ * it was recorded, so carrying it over after the encoder moved the
+ * target made the abandon check fire straight away and snap the value
+ * back to the untouched slider. */
+static void arm_slider_pickup(SliderPickup *pk)
+{
+	pk->pending   = 1;
+	pk->best_diff = -1.0f;
+	pk->anchor    = -1.0f;
+}
+
+/* One read of a pending slider pickup: `matched` is whether the slider
+ * currently lands on the target's value, `diff` how far it is from it
+ * (same 0..1 units as DRUM_PICKUP_ABANDON_MARGIN). Returns 1 while the
+ * slider should still be ignored. */
+static uint8_t slider_pickup_still_pending(SliderPickup *pk, float slider01, uint8_t matched, float diff)
+{
+	if (!pk->pending)
+		return 0;
+	if (pk->anchor < 0.0f)
+		pk->anchor = slider01;
+	if (fabsf(slider01 - pk->anchor) < DRUM_PICKUP_MOVE_THRESHOLD)
+		return 1;
+
+	if (matched) {
+		pk->pending = 0;
+	} else {
+		if (pk->best_diff < 0.0f || diff < pk->best_diff)
+			pk->best_diff = diff;
+		if (diff > pk->best_diff + DRUM_PICKUP_ABANDON_MARGIN)
+			pk->pending = 0;	/* moved further away, not closer -- give up and snap live */
+	}
+	return pk->pending;
+}
 
 void drum_ui_request_slider_pickup(void)
 {
 	for (uint8_t c = 0; c < NUM_CHANNELS; c++)
-		slider_pickup_pending[c] = 1;
+		arm_slider_pickup(&density_pickup[c]);
 }
 
 /* For the slider LED: true while channel c's slider is being ignored
@@ -475,7 +649,7 @@ void drum_ui_request_slider_pickup(void)
  * unambiguous. */
 uint8_t drum_ui_slider_pickup_pending(uint8_t chan)
 {
-	return (chan < NUM_CHANNELS) ? (slider_pickup_pending[chan] || level_pickup_pending[chan]) : 0;
+	return (chan < NUM_CHANNELS) ? (density_pickup[chan].pending || level_pickup[chan].pending) : 0;
 }
 
 static void read_channel_sliders(void)
@@ -501,11 +675,10 @@ static void read_channel_sliders(void)
 			 * a 256-level range would be sub-single-bit). */
 			uint8_t current_detent = (uint8_t)(((uint16_t)drum_chan[c].density * DRUM_DENSITY_DETENTS + 127u) / 255u);
 
-			if (slider_pickup_pending[c]) {
+			if (density_pickup[c].pending) {
 				int raw_detent = (int)(slider01 * (float)DRUM_DENSITY_DETENTS + 0.5f);
-				if (raw_detent == (int)current_detent)
-					slider_pickup_pending[c] = 0;
-				else
+				float diff = fabsf(slider01 - (float)current_detent / (float)DRUM_DENSITY_DETENTS);
+				if (slider_pickup_still_pending(&density_pickup[c], slider01, raw_detent == (int)current_detent, diff))
 					continue;
 			}
 
@@ -526,11 +699,33 @@ static void read_channel_sliders(void)
 		 * sparse" matters more than "how dense". */
 		float k_slider01 = slider01 * slider01;
 
-		if (slider_pickup_pending[c]) {
+		/* Turing mode: the same slider (same squared curve, so a slider
+		 * position means the same fraction of steps as k/n would) sets
+		 * the loop's play threshold instead of k -- full = every step,
+		 * minimum = none. */
+		if (drum_pattern_engine == PATTERN_ENGINE_TURING) {
+			o_drum_chan *d = &drum_chan[c];
+			int cur = (int)(((uint16_t)d->tm_density * DRUM_TM_DENSITY_DETENTS + 127u) / 255u);
+
+			if (density_pickup[c].pending) {
+				int raw = (int)(k_slider01 * (float)DRUM_TM_DENSITY_DETENTS + 0.5f);
+				float diff = fabsf(k_slider01 - (float)cur / (float)DRUM_TM_DENSITY_DETENTS);
+				if (slider_pickup_still_pending(&density_pickup[c], slider01, raw == cur, diff))
+					continue;
+			}
+
+			int target = slider_to_level_hysteretic(k_slider01, cur, DRUM_TM_DENSITY_DETENTS);
+			if (target != cur) {
+				d->tm_density = (uint8_t)(((uint32_t)target * 255u) / DRUM_TM_DENSITY_DETENTS);
+				drum_selected_chan = c;
+			}
+			continue;
+		}
+
+		if (density_pickup[c].pending) {
 			int raw_k = (int)(k_slider01 * (float)e->n + 0.5f);
-			if (raw_k == e->k)
-				slider_pickup_pending[c] = 0;
-			else
+			float diff = fabsf(k_slider01 - (float)e->k / (float)e->n);
+			if (slider_pickup_still_pending(&density_pickup[c], slider01, raw_k == e->k, diff))
 				continue;
 		}
 
@@ -556,10 +751,26 @@ static void read_channel_sliders(void)
  * right before it, same idiom as read_drum_preset_ui()'s load/save
  * decision -- a press released before it ever reaches SHORT_PRESSED
  * (500ms) counts as short here. */
+/* Set by read_drum_ui() the instant performance mode ends, since this
+ * whole function (and the prev_press_level[] state below it depends
+ * on) is skipped entirely while performance mode is active -- without
+ * this, a channel button that was mid-press at the moment VOCTSW flips
+ * into performance mode leaves prev_press_level[] stuck on that stale
+ * press, so the first read after flipping back out reads as a
+ * release-edge no one actually made and fires an unwanted
+ * select/global-edit-toggle. */
+static uint8_t channel_buttons_need_resync = 0;
+
 static void read_channel_buttons(void)
 {
 	static enum PressTypes prev_press_level[NUM_CHANNELS];
 	int8_t held = -1;
+
+	if (channel_buttons_need_resync) {
+		for (uint8_t c = 0; c < NUM_CHANNELS; c++)
+			prev_press_level[c] = button_pressed(c);
+		channel_buttons_need_resync = 0;
+	}
 
 	for (uint8_t c = 0; c < NUM_CHANNELS; c++) {
 		enum PressTypes level = button_pressed(c);
@@ -615,7 +826,7 @@ static void read_channel_buttons(void)
  * off-beat. Entirely separate from read_channel_buttons()/
  * read_channel_sliders() above -- read_drum_ui() calls one set or the
  * other, never both. */
-/* level_pickup_pending is declared next to slider_pickup_pending above.
+/* level_pickup is declared next to density_pickup above.
  * Armed on the edit-to-performance transition (see read_drum_ui()),
  * cleared per channel once its slider is moved back within
  * DRUM_LEVEL_PICKUP_MARGIN of the level it already had -- entering
@@ -623,6 +834,64 @@ static void read_channel_buttons(void)
  * channel's level to wherever it physically happens to be sitting,
  * almost never where it was already set to. */
 #define DRUM_LEVEL_PICKUP_MARGIN	0.03f
+
+/* Performance mode: beat repeat as a loop roll on the browse (sphere)
+ * encoder. Push to roll the last 1/8 straight away; while held, turning
+ * steps the division (clockwise = shorter, down to 1/64; counter-
+ * clockwise = longer, up to 1/2), one step per DRUM_REPEAT_CLICKS_PER_DIV
+ * clicks so it can't run away from a small nudge. Release drops back to
+ * the live kit. The outer ring shows it while held -- see
+ * display_drum_repeat() in led_cont.c. A plain turn (not pushed) is
+ * ignored, and drained so it can't pile up and move the step-edit
+ * cursor on returning to edit mode. */
+#define DRUM_REPEAT_CLICKS_PER_DIV	2
+
+static uint8_t beat_repeat_engaged = 0;
+
+static void read_beat_repeat(void)
+{
+	static int8_t	div = DRUM_REPEAT_DEFAULT_DIV;
+	static int16_t	clicks = 0;
+	static uint8_t	prev_pressed = 0;
+
+	(void)pop_encoder_q(pec_WBROWSE);
+	int16_t turn = pop_encoder_q(sec_WTSEL);
+	uint8_t pressed = (rotary_pressed(rotm_WAVETABLE) != RELEASED);
+
+	if (pressed && !prev_pressed) {
+		beat_repeat_engaged = 1;
+		div = DRUM_REPEAT_DEFAULT_DIV;
+		clicks = 0;
+		drum_repeat_request(1, (uint8_t)div);
+	}
+
+	if (pressed && beat_repeat_engaged && turn) {
+		clicks += turn;
+		int8_t new_div = div;
+		while (clicks >= DRUM_REPEAT_CLICKS_PER_DIV) {
+			clicks -= DRUM_REPEAT_CLICKS_PER_DIV;
+			new_div++;
+		}
+		while (clicks <= -DRUM_REPEAT_CLICKS_PER_DIV) {
+			clicks += DRUM_REPEAT_CLICKS_PER_DIV;
+			new_div--;
+		}
+		new_div = (int8_t)_CLAMP_I32(new_div, 0, DRUM_REPEAT_NUM_DIVS - 1);
+		if (new_div != div) {
+			div = new_div;
+			drum_repeat_request(1, (uint8_t)div);
+		}
+	}
+
+	if (!pressed && beat_repeat_engaged) {
+		beat_repeat_engaged = 0;
+		drum_repeat_request(0, (uint8_t)div);
+	}
+	prev_pressed = pressed;
+
+	if (beat_repeat_engaged)
+		start_ongoing_display_drum_repeat();
+}
 
 static void read_performance_controls(void)
 {
@@ -632,14 +901,8 @@ static void read_performance_controls(void)
 	for (uint8_t c = 0; c < NUM_CHANNELS; c++) {
 		float slider01 = _CLAMP_F(analog[A_SLIDER + c].lpf_val / 4095.0f, 0.0f, 1.0f);
 
-		if (level_pickup_pending[c]) {
-			float diff = slider01 - drum_chan[c].level;
-			if (diff < 0.0f)
-				diff = -diff;
-			if (diff <= DRUM_LEVEL_PICKUP_MARGIN)
-				level_pickup_pending[c] = 0;
-		}
-		if (!level_pickup_pending[c])
+		float diff = fabsf(slider01 - drum_chan[c].level);
+		if (!slider_pickup_still_pending(&level_pickup[c], slider01, diff <= DRUM_LEVEL_PICKUP_MARGIN, diff))
 			drum_chan[c].level = slider01;
 
 		uint8_t now = (button_pressed(c) != RELEASED);
@@ -728,6 +991,13 @@ static void apply_clock_rate_delta(uint8_t c, float delta)
 	dc->clock_rate = calc_divmult_amount(dc->clock_divmult_id);
 }
 
+static void apply_change_delta(uint8_t c, float delta)
+{
+	o_drum_chan *dc = &drum_chan[c];
+	cancel_automation_if_target(c, DRUM_PARAM_CHANGE);
+	dc->tm_change = _CLAMP_F(dc->tm_change + delta, 0.0f, 1.0f);
+}
+
 static void apply_humanize_delta(uint8_t c, float delta)
 {
 	o_drum_chan *dc = &drum_chan[c];
@@ -740,6 +1010,13 @@ static void apply_ghost_delta(uint8_t c, float delta)
 	o_drum_chan *dc = &drum_chan[c];
 	cancel_automation_if_target(c, DRUM_PARAM_GHOST);
 	dc->ghost_amount = _CLAMP_F(dc->ghost_amount + delta, 0.0f, 1.0f);
+}
+
+static void apply_freedom_delta(uint8_t c, float delta)
+{
+	o_drum_chan *dc = &drum_chan[c];
+	cancel_automation_if_target(c, DRUM_PARAM_CHAOS);
+	dc->tm_freedom = _CLAMP_F(dc->tm_freedom + delta, 0.0f, 1.0f);
 }
 
 static void apply_chaos_delta(uint8_t c, float delta)
@@ -757,7 +1034,7 @@ static void apply_chaos_delta(uint8_t c, float delta)
  * clicks, not a 0..1 fraction like the other apply_*_delta functions
  * here -- one click moves one Grids detent or one Euclid k step.
  *
- * Arms this channel's own slider_pickup_pending the same way a preset
+ * Arms this channel's own density_pickup the same way a preset
  * load does (see that flag's doc comment above) -- without it,
  * read_channel_sliders() runs again on the very next tick, sees the
  * physical slider sitting away from the value the encoder just set,
@@ -775,7 +1052,7 @@ static void apply_density_delta(uint8_t c, float delta)
 		euclid_set_k(&dc->euclid, dc->euclid.k + (int)delta);
 		__enable_irq();
 	}
-	slider_pickup_pending[c] = 1;
+	arm_slider_pickup(&density_pickup[c]);
 }
 
 /* Runs `apply` on every channel if global edit mode is active, else on
@@ -912,9 +1189,19 @@ static void read_voice_encoders(void)
 	 * chan_is_grids_driven()), so this is safe to broadcast in global
 	 * edit mode even with a mix of Grids- and Euclid-driven channels
 	 * selected. */
+	/* Turing mode: the slider already sets the play threshold, so
+	 * this turn becomes the loop's change amount instead -- the main
+	 * Turing Machine knob (0 = locked loop, full = every step re-rolled
+	 * every pass). */
 	enc = pop_encoder_q(pec_LFOSPEED);
-	if (enc && !route_cv_or_edit(DRUM_PARAM_DENSITY))
+	if (enc && drum_pattern_engine == PATTERN_ENGINE_TURING) {
+		if (!route_cv_or_edit(DRUM_PARAM_CHANGE)) {
+			apply_to_selected_or_all(apply_change_delta, (float)enc * DRUM_PARAM_STEP);
+			start_ongoing_display_drum_param(DRUM_PARAM_DISP_CHANGE);
+		}
+	} else if (enc && !route_cv_or_edit(DRUM_PARAM_DENSITY)) {
 		apply_to_selected_or_all(apply_density_delta, (float)enc);
+	}
 
 	/* Push+turn on LFOSPEED (sec_LFOGAIN, dead until now) -- total step
 	 * count, always for the selected channel only (not global-edit-mode
@@ -991,6 +1278,9 @@ static void read_voice_encoders(void)
 	if (enc && !route_cv_or_edit(DRUM_PARAM_CHAOS)) {
 		if (drum_pattern_engine == PATTERN_ENGINE_GRIDS) {
 			pattern_chaos = (uint8_t)_CLAMP_I32((int32_t)pattern_chaos + enc * DRUM_CHAOS_STEP, 0, 255);
+		} else if (drum_pattern_engine == PATTERN_ENGINE_TURING) {
+			/* Turing: freedom instead -- see tm_freedom in drum_ui.h. */
+			apply_to_selected_or_all(apply_freedom_delta, (float)enc * DRUM_PARAM_STEP);
 		} else {
 			apply_to_selected_or_all(apply_chaos_delta, (float)(enc * DRUM_CHAOS_STEP));
 		}
@@ -1031,61 +1321,321 @@ static void read_voice_select_button(void)
 	prev_pressed = now;
 }
 
-/* Grids' shared X/Y map position -- the one job left on this encoder
- * now that rotation and step count moved to LFOSHAPE/LFOSPEED+push
- * (see read_voice_encoders()), and the held-channel-nudges-level
- * override that used to live here is gone entirely (holding a channel
- * now routes CV targets instead -- see assign_cv_target_if_held()).
- * X/Y have no per-channel identity (all Grids-driven channels share
- * one map position), so this is unconditional on the selected channel,
- * unlike everything that moved off it. Does nothing outside Grids
- * mode -- currently unclaimed there. */
+/* How long the red step-edit cursor stays up after the last turn or
+ * push, in ms -- see display_drum_pattern() in led_cont.c. */
+#define DRUM_STEP_EDIT_DISPLAY_MS	2000
+
+/* Playback step the browse-encoder cursor sits on, in the selected
+ * channel's own 0..n-1 (clamped on use -- n can shrink under it). */
+static uint8_t step_edit_cursor = 0;
+
+uint8_t drum_ui_step_edit_cursor(void)
+{
+	uint8_t n = (uint8_t)drum_chan[drum_selected_chan].euclid.n;
+	return (step_edit_cursor < n) ? step_edit_cursor : (uint8_t)(n - 1);
+}
+
+/* The browse encoder (the main sphere encoder). On a Grids-driven
+ * channel: Grids' shared X/Y map position (turn = X, push+turn = Y),
+ * unconditional on the selected channel since X/Y are shared.
+ *
+ * On any euclidean channel (every channel in euclidean mode, E/F in Grids mode):
+ * manual step editing. Turning moves a red cursor around the selected
+ * channel's steps; a push (released without turning) toggles whether
+ * the cursor's step plays; a long push clears all of that channel's
+ * edits. Edits are force-on/force-off overrides on the generated
+ * pattern -- see force_on/force_off in euclid_pattern.h for how they
+ * behave when k, n, or rotation change afterwards. */
 static void read_pattern_encoder(void)
 {
-	if (drum_pattern_engine != PATTERN_ENGINE_GRIDS)
-		return;
+	static enum PressTypes prev_press = RELEASED;
+	static uint8_t turned_while_pressed = 0;
 
 	int16_t enc = pop_encoder_q(pec_WBROWSE);
 	int16_t enc2 = pop_encoder_q(sec_WTSEL);
+	enum PressTypes press = rotary_pressed(rotm_WAVETABLE);
 
-	if (enc) {
-		grids_x = (uint8_t)_CLAMP_I32((int32_t)grids_x + enc * DRUM_GRIDS_XY_STEP, 0, 255);
-		start_ongoing_display_drum_param(DRUM_PARAM_DISP_GRIDS_X);
+	if (chan_is_grids_driven(drum_selected_chan)) {
+		if (enc) {
+			grids_x = (uint8_t)_CLAMP_I32((int32_t)grids_x + enc * DRUM_GRIDS_XY_STEP, 0, 255);
+			start_ongoing_display_drum_param(DRUM_PARAM_DISP_GRIDS_X);
+		}
+		if (enc2) {
+			grids_y = (uint8_t)_CLAMP_I32((int32_t)grids_y + enc2 * DRUM_GRIDS_XY_STEP, 0, 255);
+			start_ongoing_display_drum_param(DRUM_PARAM_DISP_GRIDS_Y);
+		}
+		prev_press = press;
+		turned_while_pressed = 0;
+		return;
 	}
-	if (enc2) {
-		grids_y = (uint8_t)_CLAMP_I32((int32_t)grids_y + enc2 * DRUM_GRIDS_XY_STEP, 0, 255);
-		start_ongoing_display_drum_param(DRUM_PARAM_DISP_GRIDS_Y);
+
+	EuclidChannelState *e = &drum_chan[drum_selected_chan].euclid;
+
+	/* A turn while held (sec_WTSEL) still moves the cursor -- it's easy
+	 * to nudge the knob while pushing -- but cancels that push's
+	 * toggle, so a slightly-turned press never edits the wrong step. */
+	int16_t turn = enc + enc2;
+	if (turn) {
+		step_edit_cursor = (uint8_t)_WRAP_I16((int16_t)drum_ui_step_edit_cursor() + turn, 0, e->n);
+		start_ongoing_display_drum_step_edit(DRUM_STEP_EDIT_DISPLAY_MS);
+	}
+	if (press != RELEASED && enc2)
+		turned_while_pressed = 1;
+
+	if (press == RELEASED && prev_press != RELEASED) {
+		if (!turned_while_pressed) {
+			__disable_irq();
+			if (prev_press == LONG_PRESSED)
+				euclid_clear_edits(e);
+			else if (drum_pattern_engine == PATTERN_ENGINE_TURING)
+				euclid_toggle_step_over(e, drum_ui_step_edit_cursor(),
+				                        tm_generated(&drum_chan[drum_selected_chan], drum_ui_step_edit_cursor()));
+			else
+				euclid_toggle_step(e, drum_ui_step_edit_cursor());
+			__enable_irq();
+			start_ongoing_display_drum_step_edit(DRUM_STEP_EDIT_DISPLAY_MS);
+		}
+		turned_while_pressed = 0;
+	}
+	prev_press = press;
+}
+
+/* ── Turing Machine mode ─────────────────────────────────────────────── */
+
+uint16_t drum_tm_threshold(const o_drum_chan *d)
+{
+	/* 0..255 -> 0..256, so a full slider plays every value (0..255). */
+	return (uint16_t)d->tm_density + (d->tm_density >> 7);
+}
+
+/* Playback step -> the loop slot it plays, same mapping as the step
+ * edits (see euclid_edit_index() in euclid_pattern.c). */
+static uint8_t tm_index(const EuclidChannelState *e, int step)
+{
+	return (uint8_t)((step + e->rotation) % e->n);
+}
+
+/* tm_change is the knob position (0..1, 50 clicks); the per-step
+ * re-roll probability is its cube. Used linearly, the musically useful
+ * range (a step or two changing every few passes) was squeezed into the
+ * first ~10 clicks and everything past that was near-random: at 0.2 a
+ * 16-step loop already re-rolls ~3 steps every pass. Cubed, that point
+ * sits ~29 clicks in, the low end resolves slow drift finely (10 clicks
+ * ~ one re-roll every 8 passes), and full is still fully random. */
+static float tm_reroll_prob(const o_drum_chan *d)
+{
+	return d->tm_change * d->tm_change * d->tm_change;
+}
+
+/* ── Turing structure ──
+ *
+ * Pure random values treat every step alike, so an offbeat 16th is as
+ * likely to play (and accent) as the downbeat, and the loop reads as
+ * random rather than rhythmic. Each channel therefore also has a fixed
+ * strength ranking of its loop slots, by drum role, that the random
+ * values are blended toward -- how far is the channel's tm_freedom (OCT
+ * push+turn in Turing mode, where chaos would otherwise sit: 0 = follow
+ * the role's structure, full = the pure random loop, 0.5 by default).
+ * See drum_tm_effective().
+ *
+ * Ranking: for n = 4/8/16 the usual metric hierarchy (downbeat, then
+ * the half, then quarters, 8ths, 16ths); for any other n euclidean
+ * order (a slot outranks another if it appears in E(k,n) for a smaller
+ * k -- e.g. a triplet hierarchy for 12). Equally strong slots form a
+ * tier, and each tier gets a share of the 0..256 value range in
+ * proportion to how many slots it holds, so the slider still reads as
+ * roughly "this fraction of steps play". Within its tier a slot's
+ * position comes from its random value, so hits still fill in one at a
+ * time and re-rolls still reshuffle -- just within the structure.
+ *
+ * Each role's ranking is anchored at a different point in the loop, as
+ * a fraction of n (and it rotates with the loop, like everything else):
+ * kick on the downbeat, snare on the backbeat, closed hat on the
+ * offbeat 8ths, open hat on the "and" of 2 and 4, E and F on two
+ * different syncopated 16ths so they don't just double the kick. */
+static const uint8_t kTmRoleAnchor16[NUM_CHANNELS] = {
+	0,	/* kick: 1 */
+	4,	/* snare: 2 (then 4) */
+	2,	/* closed hat: & of 1 (then the other offbeat 8ths) */
+	6,	/* open hat: & of 2 (then & of 4) */
+	3,	/* E: syncopated 16th */
+	5,	/* F: a different syncopated 16th */
+};
+
+typedef struct {
+	uint16_t lo;	/* start of this slot's tier band, 0..255 */
+	uint16_t w;		/* band width, >= 1 */
+} TmBand;
+
+/* [channel][n][slot], built once by tm_build_structure(). */
+static TmBand tm_band[NUM_CHANNELS][EUCLID_MAX_STEPS + 1][EUCLID_MAX_STEPS];
+
+static uint8_t tm_tier(uint8_t j, uint8_t n)
+{
+	if ((n & (n - 1)) == 0) {
+		/* Power of two: tier = how far down the metric tree j sits. */
+		uint8_t levels = 0, tz = 0;
+		while ((1u << levels) < n)
+			levels++;
+		if (j == 0)
+			return 0;
+		while (!((j >> tz) & 1u))
+			tz++;
+		return (uint8_t)(levels - tz);
+	}
+
+	/* Otherwise euclidean order: the smallest k whose E(k,n) has j. */
+	EuclidChannelState e;
+	euclid_init(&e);
+	euclid_set_n(&e, n);
+	for (int k = 1; k <= n; k++) {
+		euclid_set_k(&e, k);
+		if ((e.pattern >> j) & 1u)
+			return (uint8_t)(k - 1);
+	}
+	return (uint8_t)(n - 1);
+}
+
+static void tm_build_structure(void)
+{
+	for (uint8_t c = 0; c < NUM_CHANNELS; c++) {
+		for (uint8_t n = 1; n <= EUCLID_MAX_STEPS; n++) {
+			uint8_t anchor = (uint8_t)((kTmRoleAnchor16[c] * n + 8u) / 16u) % n;
+			uint8_t tier[EUCLID_MAX_STEPS];
+			uint8_t count[EUCLID_MAX_STEPS] = {0};
+
+			for (uint8_t i = 0; i < n; i++) {
+				tier[i] = tm_tier((uint8_t)((i + n - anchor) % n), n);
+				count[tier[i]]++;
+			}
+			for (uint8_t i = 0; i < n; i++) {
+				uint16_t before = 0;
+				for (uint8_t t = 0; t < tier[i]; t++)
+					before += count[t];
+				uint16_t lo = (uint16_t)(before * 256u / n);
+				uint16_t hi = (uint16_t)((before + count[tier[i]]) * 256u / n);
+				tm_band[c][n][i].lo = lo;
+				tm_band[c][n][i].w  = (hi > lo) ? (uint16_t)(hi - lo) : 1u;
+			}
+		}
 	}
 }
 
-/* butm_LFOVCA_BUTTON is dead on the drum station (the keys-mode combo it
- * used to belong to has no call site left), so it toggles the kit-wide
- * pattern algorithm. Edge-triggered, not level: holding it must not
- * flip back and forth. */
-/* Set here (main loop), consumed and cleared in update_drum_triggers()
- * (OSC_TIM) -- same producer/consumer split as trigger_pending/
- * choke_pending, since the reset it triggers touches current_step/
- * step_phase/grids_state.step, which only OSC_TIM is otherwise allowed
- * to write. */
-static volatile uint8_t pattern_resync_pending = 0;
+/* The value a Turing step is compared against the threshold with: its
+ * random value placed within its role tier, blended toward the pure
+ * random value by the channel's freedom (chaos amount). */
+float drum_tm_effective(const o_drum_chan *d, int step)
+{
+	uint8_t c = (uint8_t)(d - drum_chan);
+	const EuclidChannelState *e = &d->euclid;
+	uint8_t slot = tm_index(e, step);
+	float v = (float)d->tm_value[slot];
+	const TmBand *b = &tm_band[c][e->n][slot];
+	float structured = (float)b->lo + v * (float)b->w / 256.0f;
+	float freedom = d->tm_freedom;
+	return structured + (v - structured) * freedom;
+}
 
+static uint8_t tm_generated(const o_drum_chan *d, int step)
+{
+	return drum_tm_effective(d, step) < (float)drum_tm_threshold(d);
+}
+
+uint8_t drum_chan_step_plays(uint8_t c, int step)
+{
+	const o_drum_chan *d = &drum_chan[c];
+	if (drum_pattern_engine == PATTERN_ENGINE_TURING) {
+		int edit = euclid_step_edit(&d->euclid, step);
+		return edit ? (edit > 0) : tm_generated(d, step);
+	}
+	return euclid_step_active(&d->euclid, step);
+}
+
+static uint8_t tm_seed_rand(void)
+{
+	static uint32_t s = 0x1B873593u;
+	s ^= s << 13;
+	s ^= s >> 17;
+	s ^= s << 5;
+	return (uint8_t)(s >> 24);
+}
+
+/* Hits get values under the threshold and rests values at or over it,
+ * each spread randomly within its side, so the loop starts out playing
+ * the euclidean pattern exactly but with a random strength order --
+ * which steps drop out first as the slider comes down, which accent. */
+static void tm_seed_from_euclid(o_drum_chan *d)
+{
+	const EuclidChannelState *e = &d->euclid;
+
+	d->tm_density = (e->n > 0) ? (uint8_t)((e->k * 255 + e->n / 2) / e->n) : 0;
+	uint16_t t = drum_tm_threshold(d);
+
+	for (uint8_t idx = 0; idx < EUCLID_MAX_STEPS; idx++) {
+		uint8_t hit = 0;
+		if (idx < e->n) {
+			int step = (idx - e->rotation + e->n) % e->n;
+			hit = (e->pattern >> step) & 1u;
+		}
+		uint8_t r = tm_seed_rand();
+		if (hit && t > 0)
+			d->tm_value[idx] = (uint8_t)((uint16_t)r * t / 256u);
+		else if (t < 256)
+			d->tm_value[idx] = (uint8_t)(t + (uint16_t)r * (256u - t) / 256u);
+		else
+			d->tm_value[idx] = r;
+	}
+	d->tm_seeded = 1;
+}
+
+void drum_ui_tm_seed_unseeded(void)
+{
+	for (uint8_t c = 0; c < NUM_CHANNELS; c++) {
+		if (drum_chan[c].tm_seeded)
+			continue;
+		__disable_irq();
+		tm_seed_from_euclid(&drum_chan[c]);
+		__enable_irq();
+	}
+}
+
+/* Set from the main loop (pattern-mode switch, preset load), consumed in
+ * update_drum_triggers() (OSC_TIM): realigns every channel's fired-step
+ * counter to wherever the new mode/settings put it, without firing.
+ * Positions themselves are all derived from the one shared pulse count,
+ * so a mode switch lands every channel in phase with no reset needed --
+ * this just stops the switch itself from reading as a burst of steps. */
+static volatile uint8_t pattern_realign_pending = 0;
+
+void drum_ui_request_pattern_realign(void) { pattern_realign_pending = 1; }
+
+/* Bar tick and the fractional progress through the current pulse, both
+ * written once per OSC_TIM tick in update_drum_triggers() and read
+ * (loosely -- a stale-by-one-tick read is imperceptible here) by
+ * read_automation() on the main loop to index/interpolate the
+ * automation lanes. */
+static volatile uint16_t g_bar_tick  = 0;
+static volatile float    g_clk_frac  = 0.0f;
+
+/* butm_LFOVCA_BUTTON is dead on the drum station (the keys-mode combo it
+ * used to belong to has no call site left), so it cycles the kit-wide
+ * pattern mode: euclidean -> Grids -> Turing -> euclidean. Edge-
+ * triggered, not level: holding it must not keep cycling. */
 static void read_pattern_engine_button(void)
 {
 	static uint8_t prev_pressed = 0;
 	uint8_t now = (button_pressed(butm_LFOVCA_BUTTON) != RELEASED);
 
 	if (now && !prev_pressed) {
-		drum_pattern_engine = (drum_pattern_engine == PATTERN_ENGINE_EUCLID)
-		                    ? PATTERN_ENGINE_GRIDS : PATTERN_ENGINE_EUCLID;
+		switch (drum_pattern_engine) {
+			case PATTERN_ENGINE_EUCLIDEAN:	drum_pattern_engine = PATTERN_ENGINE_GRIDS;  break;
+			case PATTERN_ENGINE_GRIDS:		drum_pattern_engine = PATTERN_ENGINE_TURING; break;
+			default:						drum_pattern_engine = PATTERN_ENGINE_EUCLIDEAN; break;
+		}
+		if (drum_pattern_engine == PATTERN_ENGINE_TURING)
+			drum_ui_tm_seed_unseeded();
 		start_ongoing_display_drum_engine();
-		/* Whichever engine is now active resumes its channels from
-		 * wherever they last were, which can be anywhere -- while
-		 * they were inactive, the master clock (and the two Other channels,
-		 * always euclidean regardless of mode) kept moving without
-		 * them. Force everything back to a synced downbeat rather
-		 * than let the just-switched-to channels start out of phase
-		 * with the ones that never stopped. */
-		pattern_resync_pending = 1;
+		pattern_realign_pending = 1;
 	}
 	prev_pressed = now;
 }
@@ -1207,24 +1757,43 @@ void read_drum_ui(void)
 
 	if (now_performance_mode) {
 		/* Just switched in from edit mode -- arm soft pickup on every
-		 * slider (see level_pickup_pending's doc comment) rather than
+		 * slider (see level_pickup's doc comment) rather than
 		 * letting each one instantly snap the channel's level to
 		 * wherever it physically happens to be sitting. */
 		if (!was_performance_mode) {
 			for (uint8_t c = 0; c < NUM_CHANNELS; c++)
-				level_pickup_pending[c] = 1;
+				arm_slider_pickup(&level_pickup[c]);
 		}
 		was_performance_mode = 1;
 		read_performance_controls();
+		read_beat_repeat();
 		return;
 	}
 	if (was_performance_mode) {
 		/* Just switched back from performance mode -- arm the same
 		 * soft pickup in the other direction, on k/density this
 		 * time, so the pattern doesn't snap to wherever the slider
-		 * happens to be sitting after moving levels around. */
-		for (uint8_t c = 0; c < NUM_CHANNELS; c++)
-			slider_pickup_pending[c] = 1;
+		 * happens to be sitting after moving levels around. Also
+		 * clear level_pickup: any channel whose slider was
+		 * never nudged back to its level in performance mode would
+		 * otherwise leave that flag set forever, which is harmless
+		 * functionally (read_channel_sliders() never looks at it) but
+		 * leaves the shared pickup LED reporting a stale pending state
+		 * for a mode that's no longer active. And resync
+		 * read_channel_buttons()'s press tracking -- see
+		 * channel_buttons_need_resync's doc comment. */
+		for (uint8_t c = 0; c < NUM_CHANNELS; c++) {
+			arm_slider_pickup(&density_pickup[c]);
+			level_pickup[c].pending = 0;
+		}
+		channel_buttons_need_resync = 1;
+
+		/* A repeat held while flipping back to edit mode ends here --
+		 * the encoder it lives on is the step editor in edit mode. */
+		if (beat_repeat_engaged) {
+			beat_repeat_engaged = 0;
+			drum_repeat_request(0, DRUM_REPEAT_DEFAULT_DIV);
+		}
 	}
 	was_performance_mode = 0;
 
@@ -1276,30 +1845,43 @@ static float humanize_rand01(void)
 	return (float)(humanize_rng >> 8) / (float)0x00FFFFFFu;
 }
 
-/* How much of a channel's ghost_pattern turns over each time it's
- * mutated -- see mutate_ghost_pattern() below. */
+/* How many of a channel's per-step ghost values are rerolled each
+ * lap -- see mutate_ghost_rand() below. */
 #define DRUM_GHOST_MUTATE_CHANCE	0.15f
 
-/* Evolves a channel's existing ghost_pattern for its next bar (Euclid)
- * or lap (Grids) rather than replacing it outright: each of the low
- * `num_bits` bits has only a DRUM_GHOST_MUTATE_CHANCE chance of being
- * touched at all, and only a touched bit gets re-rolled (set with
- * probability `ghost_amount`, clear otherwise) -- the rest carry over
- * unchanged. A full reroll every bar is indistinguishable from
+/* Evolves a channel's ghost values for its next lap rather than
+ * replacing them outright: each of the first `num_steps` has only a
+ * DRUM_GHOST_MUTATE_CHANCE chance of being rerolled, the rest carry
+ * over unchanged. A full reroll every lap is indistinguishable from
  * randomizing every hit fresh each time; this instead reads as one
- * recognizable pattern that slowly drifts, a few steps at a time,
- * bar over bar. */
-static uint32_t mutate_ghost_pattern(uint32_t pattern, float ghost_amount, uint8_t num_bits)
+ * recognizable pattern that slowly drifts, a few steps at a time. */
+static void mutate_ghost_rand(o_drum_chan *d, uint8_t num_steps)
 {
-	for (uint8_t i = 0; i < num_bits; i++) {
-		if (humanize_rand01() >= DRUM_GHOST_MUTATE_CHANCE)
-			continue;
-		if (humanize_rand01() < ghost_amount)
-			pattern |= (1u << i);
-		else
-			pattern &= ~(1u << i);
+	for (uint8_t i = 0; i < num_steps && i < sizeof(d->ghost_rand); i++) {
+		if (humanize_rand01() < DRUM_GHOST_MUTATE_CHANCE)
+			d->ghost_rand[i] = (uint8_t)(humanize_rand01() * 255.0f);
 	}
-	return pattern;
+}
+
+/* 0..1: fraction of empty steps that become ghosts. The bottom half of
+ * the knob scales with the pattern's own density (so a sparse pattern
+ * sprouts proportionally fewer), reaching density_frac at 50%; the top
+ * half then opens up from there to every empty step at 100%. */
+static float ghost_threshold(const o_drum_chan *d, float density_frac)
+{
+	float g = d->ghost_amount;
+	if (g <= 0.0f || density_frac <= 0.0f)
+		return 0.0f;
+	if (g <= 0.5f)
+		return 2.0f * g * density_frac;
+	return density_frac + (1.0f - density_frac) * (2.0f * g - 1.0f);
+}
+
+static uint8_t ghost_step(const o_drum_chan *d, uint8_t step, float threshold)
+{
+	if (step >= sizeof(d->ghost_rand))
+		return 0;
+	return ((float)d->ghost_rand[step] + 0.5f) / 256.0f < threshold;
 }
 
 /* 0..1: how densely packed this channel's own pattern currently is --
@@ -1313,6 +1895,8 @@ static float channel_density_frac(const o_drum_chan *d, int8_t grids_part)
 {
 	if (grids_part >= 0)
 		return (float)d->density / 255.0f;
+	if (drum_pattern_engine == PATTERN_ENGINE_TURING)
+		return (float)d->tm_density / 255.0f;
 	return (d->euclid.n > 0) ? (float)d->euclid.k / (float)d->euclid.n : 0.0f;
 }
 
@@ -1534,6 +2118,7 @@ void update_drum_triggers(void)
 		}
 
 		uint8_t cv_high = 0;
+		float cv = 0.0f;
 
 		/* A plugged CV jack takes over as this channel's trigger source
 		 * only in DRUM_CV_TARGET_TRIGGER -- any other target is read
@@ -1543,7 +2128,7 @@ void update_drum_triggers(void)
 		 * or unplugging drops back in sync rather than at a stale step. */
 		uint8_t cv_override = (d->cv_mode == DRUM_CV_TARGET_TRIGGER) && analog_jack_plugged(A_VOCT + c);
 		if (cv_override) {
-			float cv = analog[A_VOCT + c].lpf_val / 4095.0f;
+			cv = analog[A_VOCT + c].lpf_val / 4095.0f;
 			cv_high = (cv > DRUM_CV_TRIG_THRESHOLD);
 		}
 
@@ -1563,39 +2148,44 @@ void update_drum_triggers(void)
 			if (grids_advanced) {
 				float density_frac = channel_density_frac(d, grids_part);
 
-				/* New lap: mutate which steps are ghost hits before
+				/* New lap: drift which steps are ghost hits before
 				 * evaluating step 0 below, so this lap's ghost layer
-				 * (and step 0 itself) is settled up front. Scaled by
-				 * density_frac -- see its doc comment. */
+				 * (and step 0 itself) is settled up front. */
 				if (grids_state.step == 0)
-					d->ghost_pattern = mutate_ghost_pattern(d->ghost_pattern, d->ghost_amount * density_frac, GRIDS_NUM_STEPS);
+					mutate_ghost_rand(d, GRIDS_NUM_STEPS);
 
 				/* pattern_chaos itself scaled by density_frac too, same
 				 * reasoning as ghost above -- a near-empty pattern
 				 * shouldn't get proportionally the same chaos jitter as
 				 * a dense one. */
 				pattern_hit = grids_step_active(&grids_state, (uint8_t)grids_part, grids_state.step,
-				                                grids_x, grids_y, d->density,
+				                                grids_x_eff, grids_y_eff, d->density,
 				                                (uint8_t)((float)pattern_chaos * density_frac), &out_level);
 				/* Ghost: an extra quiet hit on a step Grids itself
 				 * didn't fire -- chaos is already baked into
 				 * grids_step_active() above, so it doesn't need a
 				 * separate roll here the way Euclid does below. */
-				if (!pattern_hit && ((d->ghost_pattern >> grids_state.step) & 1u))
+				if (!pattern_hit && ghost_step(d, grids_state.step, ghost_threshold(d, density_frac)))
 					ghost_hit = 1;
+
+				/* Late-reset downbeat this channel already covered --
+				 * see relabel_as_downbeat(). */
+				if (relabel_suppress[c]) {
+					relabel_suppress[c] = 0;
+					pattern_hit = 0;
+					ghost_hit = 0;
+				}
 			}
 
 			if (cv_override) {
-				/* CV bypasses Grids entirely -- no level to derive an
-				 * accent from, so these always land at normal gain,
-				 * and humanize doesn't apply (real-world timing already). */
-				if (cv_high && !prev_cv_high[c]) {
-					d->accent_gain = DRUM_ACCENT_GAIN;
-					fire(c);
-				}
+				/* CV bypasses Grids entirely -- velocity comes from the
+				 * trigger's own height instead, and humanize doesn't
+				 * apply (real-world timing already). */
+				handle_cv_trigger(c, cv, cv_high && !prev_cv_high[c]);
 			} else if (pattern_hit) {
 				float base_gain = (out_level > GRIDS_ACCENT_LEVEL) ? DRUM_ACCENT_GAIN : DRUM_UNACCENT_GAIN;
 				schedule_pattern_hit(c, base_gain);
+				chan_hit_this_pulse[c] = 1;
 			} else if (ghost_hit) {
 				schedule_pattern_hit(c, DRUM_GHOST_GAIN);
 			}
@@ -1700,8 +2290,9 @@ void update_drum_triggers(void)
 			 * reads as the downbeat and fires loud, same binary split
 			 * Grids already has -- everything else, including a
 			 * chaos-flipped-on step, fires normal. */
-			float base_gain = (!chaos_flip && d->euclid.current_step == 0) ? DRUM_ACCENT_GAIN : DRUM_UNACCENT_GAIN;
+			float base_gain = (!chaos_flip && accent) ? DRUM_ACCENT_GAIN : DRUM_UNACCENT_GAIN;
 			schedule_pattern_hit(c, base_gain);
+			chan_hit_this_pulse[c] = 1;
 		} else if (ghost_hit) {
 			schedule_pattern_hit(c, DRUM_GHOST_GAIN);
 		}
@@ -1728,10 +2319,15 @@ static float render_rand01(void)
 	return (float)(render_rng >> 8) / (float)0x00FFFFFFu;
 }
 
-/* Rerolls a fresh bipolar offset (-amount..+amount) for each of filter/
- * decay/other that has a nonzero *_random amount, on top of that
- * param's own base value -- one new roll per hit, not held between
- * hits. Called right before ops->trigger() below. */
+/* Applies each of filter/decay/other's carried-over bipolar offset
+ * (-amount..+amount) on top of that param's own base value. The offset
+ * itself only gets a fresh roll with probability == its own *_random
+ * amount -- so a low amount reads as a mostly-static offset that
+ * occasionally nudges, while amount==1.0 rerolls every single hit (the
+ * old always-reroll behavior). This both grows the reroll rate and the
+ * roll's own range with the knob, same as the TODO asked for ghost
+ * notes' bar-to-bar drift to also apply here, just per-hit instead of
+ * per-bar. Called right before ops->trigger() below. */
 static void apply_random_offsets(uint8_t c)
 {
 	o_drum_chan *d = &drum_chan[c];
@@ -1739,27 +2335,40 @@ static void apply_random_offsets(uint8_t c)
 		return;
 
 	if (d->filter_random > 0.0f) {
-		float offset = (render_rand01() * 2.0f - 1.0f) * d->filter_random;
-		d->ops->set_filter(d->state, _CLAMP_F(d->filter + offset, 0.0f, 1.0f));
+		if (render_rand01() < d->filter_random)
+			d->filter_offset = (render_rand01() * 2.0f - 1.0f) * d->filter_random;
+		else
+			d->filter_offset = _CLAMP_F(d->filter_offset, -d->filter_random, d->filter_random);
+		d->ops->set_filter(d->state, _CLAMP_F(d->filter + d->filter_offset, 0.0f, 1.0f));
+	} else {
+		d->filter_offset = 0.0f;
 	}
 	if (d->decay_random > 0.0f) {
-		float offset = (render_rand01() * 2.0f - 1.0f) * d->decay_random;
-		d->ops->set_decay(d->state, _CLAMP_F(d->decay + offset, 0.0f, 1.0f));
+		if (render_rand01() < d->decay_random)
+			d->decay_offset = (render_rand01() * 2.0f - 1.0f) * d->decay_random;
+		else
+			d->decay_offset = _CLAMP_F(d->decay_offset, -d->decay_random, d->decay_random);
+		d->ops->set_decay(d->state, _CLAMP_F(d->decay + d->decay_offset, 0.0f, 1.0f));
+	} else {
+		d->decay_offset = 0.0f;
 	}
 	if (d->other_random > 0.0f) {
-		float offset = (render_rand01() * 2.0f - 1.0f) * d->other_random;
-		d->ops->set_other(d->state, _CLAMP_F(d->other + offset, 0.0f, 1.0f));
+		if (render_rand01() < d->other_random)
+			d->other_offset = (render_rand01() * 2.0f - 1.0f) * d->other_random;
+		else
+			d->other_offset = _CLAMP_F(d->other_offset, -d->other_random, d->other_random);
+		d->ops->set_other(d->state, _CLAMP_F(d->other + d->other_offset, 0.0f, 1.0f));
+	} else {
+		d->other_offset = 0.0f;
 	}
 }
 
-void drum_render_channel(uint8_t chan, float *out, int n)
+/* Choke/trigger handling shared by the mono and stereo render entry
+ * points -- it must run exactly once per channel per block whichever one
+ * the mix stage picks, so it lives here rather than being duplicated. */
+static void drum_channel_preroll(uint8_t chan)
 {
 	o_drum_chan *d = &drum_chan[chan];
-
-	if (!d->ops) {
-		memset(out, 0, (size_t)n * sizeof(float));
-		return;
-	}
 
 	if (d->choke_pending) {
 		d->choke_pending = 0;
@@ -1776,6 +2385,32 @@ void drum_render_channel(uint8_t chan, float *out, int n)
 		apply_random_offsets(chan);
 		d->ops->trigger(d->state, d->pitch);
 	}
+}
 
+void drum_render_channel(uint8_t chan, float *out, int n)
+{
+	o_drum_chan *d = &drum_chan[chan];
+
+	if (!d->ops) {
+		memset(out, 0, (size_t)n * sizeof(float));
+		return;
+	}
+	drum_channel_preroll(chan);
 	d->ops->render(d->state, out, n);
+}
+
+/* Only call when the channel's voice actually implements render_stereo;
+ * the mix stage checks first, because a voice without it wants the
+ * parity panning instead (see process_audio_block_codec()). */
+void drum_render_channel_stereo(uint8_t chan, float *outL, float *outR, int n)
+{
+	o_drum_chan *d = &drum_chan[chan];
+
+	if (!d->ops || !d->ops->render_stereo) {
+		memset(outL, 0, (size_t)n * sizeof(float));
+		memset(outR, 0, (size_t)n * sizeof(float));
+		return;
+	}
+	drum_channel_preroll(chan);
+	d->ops->render_stereo(d->state, outL, outR, n);
 }

@@ -264,7 +264,6 @@ typedef struct o_params{
 } o_params;
 
 void 		check_reset_navigation(void);
-void 		read_selbus_buttons(void);
 void 		cache_uncache_pitch_params(enum CacheUncache cache_uncache);
 void 		init_pitch_params(void);
 void 		init_params(void);
@@ -300,7 +299,6 @@ uint8_t 	is_channel_in_chord_mode(uint8_t chan);
 
 
 // --------- LOCK ---------
-void 		update_osc_param_lock(void);
 void 		cache_uncache_locks(enum CacheUncache cache_uncache);
 void 		unlock_all(void);
 void 		toggle_lock(uint8_t chan);
@@ -386,5 +384,3 @@ void 		read_wt_bankCV(void);
 void 		set_num_sphere_filled(uint8_t num_filled);
 
 uint32_t 	abs(int32_t v);
-
-void 		read_selbus_buttons(void);

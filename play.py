@@ -1,8 +1,11 @@
+import gc
 import sys
 import time
 
 import sounddevice as sd
 import soundfile as sf
+
+gc.disable()
 
 input_file = sys.argv[1] if len(sys.argv) > 1 else 'build/main.wav'
 

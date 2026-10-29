@@ -28,6 +28,24 @@ SOURCES  += $(wildcard src/*.c)
 SOURCES  += $(wildcard src/*.cc)
 SOURCES  += $(wildcard src/*.cpp)
 SOURCES  += $(wildcard src/drivers/*.c)
+
+# Set INCLUDE_MPUMP_CHIP_ROLLER_DRUMS=0 to drop the mpump/chip/roller
+# drum-voice families from the build to cut binary size. Defaulted to 0
+# FOR NOW while those families are unused (they're also hidden from
+# voice selection at runtime -- see voice_engine_hidden() in drum_ui.c --
+# so this is a belt-and-braces size cut on top of that, not the only
+# thing keeping them out of reach). kDrumVoiceRegistry's rows for these
+# families are dropped entirely rather than nulled in place (see the
+# DRUM_VOICE_DISABLE_MPUMP_CHIP_ROLLER guards in
+# drum_voice.h/drum_voice.c/drum_ui.c), which shifts every later voice's
+# preset index -- do not flash a build with this =0 and then load/save
+# presets you care about; set INCLUDE_MPUMP_CHIP_ROLLER_DRUMS=1 first.
+INCLUDE_MPUMP_CHIP_ROLLER_DRUMS ?= 0
+ifeq ($(INCLUDE_MPUMP_CHIP_ROLLER_DRUMS),0)
+SOURCES := $(filter-out src/drum_voice_mpump_%.c src/drum_voice_chip_%.c src/drum_voice_roller_%.c src/drum_roller_metal.c,$(SOURCES))
+DRUM_VOICE_CFLAGS += -DDRUM_VOICE_DISABLE_MPUMP_CHIP_ROLLER
+endif
+
 SOURCES  += $(wildcard $(CORE)/src/*.c)
 SOURCES  += $(wildcard $(CORE)/src/*.s)
 
@@ -120,6 +138,7 @@ CFLAGS = $(DEBUG_FLAG) -Wall \
 	-fno-common \
 	-fdata-sections -ffunction-sections \
 	-specs=nano.specs \
+	$(DRUM_VOICE_CFLAGS) \
 
 DEPFLAGS = -MMD -MP -MF $(BUILDDIR)/$(basename $<).d
 
@@ -147,6 +166,13 @@ LFLAGS =  -Wl,-Map,build/main.map,--cref \
 	-T $(LDSCRIPT)
 
 # build/src/hardware_tests.o: OPTFLAG = -O0
+
+# Tried an -Os override here (isolated from the -flto -fwhole-program
+# partition, same pattern as led_cont.o's -O0 below): made the binary
+# LARGER (+6.2KB), not smaller. Pulling a file out of the whole-program
+# LTO partition loses the cross-TU inlining/dead-code-elimination that
+# partition was already doing, and that costs more than -Os saves locally.
+# See the Makefile-wide OPTFLAG default instead if pursuing -Os further.
 
 #-----------------------------------
 # Uncomment to compile unoptimized:
@@ -308,8 +334,15 @@ endif
 wav: fsk-wav
 
 fsk-wav: $(BIN)
+	# -k is the blank after a PLAIN page (no flash erase -- just a 16KB
+	# word-program, fast); -e is the blank after a page that lands on a
+	# real flash sector-erase boundary (see SWN_FLASH_SECTOR_ADDRESSES in
+	# encoder.py), which needs the full margin -k used to give every page
+	# unconditionally. Only ~4-6 of a typical build's ~20 pages are real
+	# boundaries, so this cuts the total blank time substantially without
+	# touching the erase-boundary margin at all.
 	export PYTHONPATH='.' && python3 stm_audio_bootloader/fsk/encoder.py \
-		-s 44100 -b 16 -n 8 -z 4 -p 256 -g 16384 -k 1800 \
+		-s 44100 -b 16 -n 8 -z 4 -p 256 -g 16384 -k 300 -e 1800 \
 		$(BIN)
 
 release: wav

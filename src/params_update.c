@@ -59,7 +59,6 @@
 #include "ui_modes.h"
 #include "oscillator.h"
 #include "drivers/flashram_spidma.h"
-#include "preset_manager_selbus.h"
 
 extern enum UI_Modes ui_mode;
 extern o_lfos lfos;
@@ -547,51 +546,6 @@ void cache_uncache_pitch_params(enum CacheUncache cache_uncache)
 }
 
 static uint8_t new_key_armed[NUM_CHANNELS] = {0};
-
-enum SelBusActions {SELBUS_NO_ACTION, SELBUS_TOGGLE_RECALL, SELBUS_TOGGLE_SAVE, SELBUS_STORE_SETTINGS};
-void read_selbus_buttons(void)
-{
-	static enum SelBusActions selbus_action_armed = SELBUS_NO_ACTION;
-
-	if (key_combo_show_selbus_allows()) {
-		calc_params.already_handled_button[1] = 1;
-		calc_params.already_handled_button[butm_LFOVCA_BUTTON] = 1;
-		calc_params.already_handled_button[butm_LFOMODE_BUTTON] = 1;
-		start_ongoing_display_selbus();
-	}
-	if (key_combo_toggle_selbus_recall()) {
-		if (selbus_action_armed != SELBUS_TOGGLE_RECALL)
-			sel_bus_toggle_recall_allow();
-		selbus_action_armed = SELBUS_TOGGLE_RECALL;
-	}
-	else if (system_settings.selbus_can_save == SELBUS_SAVE_ENABLED && key_combo_disable_selbus_save()) {
-		if (selbus_action_armed != SELBUS_TOGGLE_SAVE)
-			sel_bus_toggle_save_allow();
-		selbus_action_armed = SELBUS_TOGGLE_SAVE;
-	}
-	else if (system_settings.selbus_can_save == SELBUS_SAVE_DISABLED && key_combo_enable_selbus_save()) {
-		if (selbus_action_armed != SELBUS_TOGGLE_SAVE)
-			sel_bus_toggle_save_allow();
-		selbus_action_armed = SELBUS_TOGGLE_SAVE;
-	}
-
-	if (!key_combo_toggle_selbus_recall() && (selbus_action_armed == SELBUS_TOGGLE_RECALL)) {
-		start_ongoing_display_selbus();
-		selbus_action_armed = SELBUS_STORE_SETTINGS;
-	}
-	else if (!key_combo_disable_selbus_save() && (selbus_action_armed == SELBUS_TOGGLE_SAVE)) {
-		start_ongoing_display_selbus();
-		selbus_action_armed = SELBUS_STORE_SETTINGS;
-	}
-	if (!key_combo_show_selbus_allows()) {
-		//stop_all_displays();
-		if (selbus_action_armed == SELBUS_STORE_SETTINGS) {
-			save_flash_params();
-			selbus_action_armed = SELBUS_NO_ACTION;
-		}
-	}
-
-}
 
 void read_noteon(uint8_t i)
 {
@@ -1205,26 +1159,6 @@ void toggle_lock(uint8_t chan)
 	params.wtsel_lock[chan] = lock_status;
 	lfos.locked[chan] = lock_status;
 }
-
-void update_osc_param_lock(void)
-{
-	uint8_t chan;
-
-	for (chan=0; chan<NUM_CHANNELS; chan++)
-	{
-		if (key_combo_lock_channel(chan))
-		{
-			if (calc_params.lock_change_staged[chan]==0)
-				calc_params.lock_change_staged[chan] = 1;
-		}
-		else
-			if (calc_params.lock_change_staged[chan]==2)
-				calc_params.lock_change_staged[chan] = 0;
-	}
-}
-
-
-
 
 void update_oct(int16_t tmp)
 {

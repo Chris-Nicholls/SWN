@@ -54,7 +54,7 @@
 #include "system_settings.h"
 #include "preset_manager.h"
 #include "preset_manager_UI.h"
-#include "preset_manager_selbus.h"
+
 #include "compressor.h"
 #include "ui_modes.h"
 #include "quantz_scales.h"
@@ -65,7 +65,7 @@
 #include "analog_conditioning.h"
 #include "UI_conditioning.h"
 #include "drivers/flashram_spidma.h"
-#include "sel_bus.h"
+
 #include "drum_ui.h"
 #include "drum_preset.h"
 
@@ -131,8 +131,6 @@ int main(void)
 	init_pwm_leds();
 
 	HAL_Delay(80);
-
-	selBus_Init();
 
 	// Initialize starting values
 	init_color_palette();
@@ -245,8 +243,6 @@ int main(void)
 
 	start_led_display();
 
-	selBus_Start();
-
 	/* Temporary diagnostic: measure main-loop iteration period AND each
 	 * sub-step individually so a ~100 ms spike in one call can be
 	 * pinpointed. Values land in timekeeper.c globals and are rendered
@@ -255,10 +251,8 @@ int main(void)
 	extern volatile uint32_t diag_main_loop_peak_cycles;
 	extern volatile uint32_t diag_ml_switches_peak_cycles;
 	extern volatile uint32_t diag_ml_oscparam_peak_cycles;
-	extern volatile uint32_t diag_ml_selbusbtn_peak_cycles;
 	extern volatile uint32_t diag_ml_uimode_peak_cycles;
 	extern volatile uint32_t diag_ml_loadsave_peak_cycles;
-	extern volatile uint32_t diag_ml_selbusev_peak_cycles;
 	extern volatile uint32_t diag_main_loop_iter_count;
 
 	#define DIAG_TIME(peak_var, call) do { \
@@ -285,12 +279,9 @@ int main(void)
 		read_drum_ui();
 
 		DIAG_TIME(diag_ml_switches_peak_cycles,  read_switches());
-		DIAG_TIME(diag_ml_oscparam_peak_cycles,  update_osc_param_lock());
-		DIAG_TIME(diag_ml_selbusbtn_peak_cycles, read_selbus_buttons());
 		DIAG_TIME(diag_ml_uimode_peak_cycles,    check_ui_mode_requests());
 		DIAG_TIME(diag_ml_loadsave_peak_cycles,  read_drum_preset_ui());
 		update_drum_autosave();
-		DIAG_TIME(diag_ml_selbusev_peak_cycles,  check_sel_bus_event());
 
 		if (ui_mode == VOCT_CALIBRATE) process_voct_calibrate_mode();
 

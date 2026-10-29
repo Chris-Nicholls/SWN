@@ -297,20 +297,21 @@ void update_lfo_sample(void)
 void update_lfo_params(void)
 {
 	apply_lfo_reset();
-	read_LFO_phase();
-	/* read_LFO_shape() and read_LFO_speed_gain() used to live here,
-	 * popping pec_LFOSHAPE/pec_LFOSPEED at 7.2 kHz (this runs off
-	 * PWM_OUTS_TIM) -- they raced drum_ui.c's own, much-lower-rate
-	 * reads of the same queues (main loop) and always won, so the
-	 * drum engine's per-channel voice-cycle and clock divide/multiply
-	 * never actually saw a turn. Their own side effects
-	 * (lfos.shape[]/lfos.gain[]/lfos.lpg_decay[]/lfos.divmult_id[])
+	/* read_LFO_phase(), read_LFO_shape() and read_LFO_speed_gain() used
+	 * to live here, popping sec_LFOPHASE/pec_LFOSHAPE/pec_LFOSPEED at
+	 * 7.2 kHz (this runs off PWM_OUTS_TIM) -- they raced drum_ui.c's
+	 * own, much-lower-rate reads of the same queues (main loop) and
+	 * always won, so the drum engine's controls on those encoders never
+	 * actually saw a turn (read_LFO_phase() outlived the other two, and
+	 * kept eating LFOSHAPE push+turn -- per-channel clock divide/
+	 * multiply). Their own side effects (lfos.shape[]/lfos.gain[]/
+	 * lfos.phase_id[]/lfos.phase_spread/lfos.lpg_decay[]/lfos.divmult_id[])
 	 * were also live in the background; none of that is read by the
 	 * drum engine, so removed rather than reconciled.
 	 *
 	 * read_lfo_cv() (Global VCA ducking off the LFO CV jack) used to
 	 * live here too -- that jack is now the pattern-reset trigger
-	 * instead (see read_reset_trigger() in drum_ui.c), so the two uses
+	 * instead (see update_pulse_clock() in drum_ui.c), so the two uses
 	 * would have fought over the same physical input. */
 }
 

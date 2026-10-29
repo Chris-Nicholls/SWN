@@ -157,6 +157,8 @@ void euclid_init(EuclidChannelState *st)
     st->k = 4;
     st->rotation = 0;
     st->current_step = 0;
+    st->force_on = 0;
+    st->force_off = 0;
     euclid_recompute(st);
 }
 
@@ -188,8 +190,64 @@ bool euclid_advance(EuclidChannelState *st)
     return euclid_step_active(st, st->current_step);
 }
 
-bool euclid_step_active(const EuclidChannelState *st, int step)
+/* Playback step -> the pattern-space index its edit bits live at (same
+ * mapping euclid_rotate() uses). */
+static int euclid_edit_index(const EuclidChannelState *st, int step)
+{
+    int idx = ((step % st->n) + st->n) % st->n;
+    return (idx + st->rotation) % st->n;
+}
+
+static bool euclid_generated_active(const EuclidChannelState *st, int step)
 {
     int idx = ((step % st->n) + st->n) % st->n;
     return (st->pattern & (1u << idx)) != 0;
+}
+
+bool euclid_step_active(const EuclidChannelState *st, int step)
+{
+    uint32_t bit = 1u << euclid_edit_index(st, step);
+    if (st->force_on & bit)
+        return true;
+    if (st->force_off & bit)
+        return false;
+    return euclid_generated_active(st, step);
+}
+
+void euclid_toggle_step(EuclidChannelState *st, int step)
+{
+    euclid_toggle_step_over(st, step, euclid_generated_active(st, step));
+}
+
+void euclid_toggle_step_over(EuclidChannelState *st, int step, bool generated)
+{
+    uint32_t bit = 1u << euclid_edit_index(st, step);
+    int edit = euclid_step_edit(st, step);
+    bool now = edit ? (edit > 0) : generated;
+    bool want = !now;
+
+    st->force_on  &= ~bit;
+    st->force_off &= ~bit;
+    if (want != generated) {
+        if (want)
+            st->force_on |= bit;
+        else
+            st->force_off |= bit;
+    }
+}
+
+int euclid_step_edit(const EuclidChannelState *st, int step)
+{
+    uint32_t bit = 1u << euclid_edit_index(st, step);
+    if (st->force_on & bit)
+        return 1;
+    if (st->force_off & bit)
+        return -1;
+    return 0;
+}
+
+void euclid_clear_edits(EuclidChannelState *st)
+{
+    st->force_on = 0;
+    st->force_off = 0;
 }

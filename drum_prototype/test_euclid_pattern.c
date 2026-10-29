@@ -126,6 +126,69 @@ int main(void)
         check_true("rotation wraps large values into [0,n)", st.rotation == 3);
     }
 
+    {
+        /* Manual step edits: force_on/force_off layered over the
+         * generated pattern. E(4,16) plays steps 0,4,8,12. */
+        EuclidChannelState st;
+        euclid_init(&st);
+        euclid_set_n(&st, 16);
+        euclid_set_k(&st, 4);
+
+        euclid_toggle_step(&st, 2);
+        check_true("toggle adds a rest", euclid_step_active(&st, 2) && euclid_step_edit(&st, 2) == 1);
+        euclid_toggle_step(&st, 4);
+        check_true("toggle removes a hit", !euclid_step_active(&st, 4) && euclid_step_edit(&st, 4) == -1);
+        euclid_toggle_step(&st, 4);
+        check_true("toggling back clears the edit", euclid_step_active(&st, 4) && euclid_step_edit(&st, 4) == 0);
+
+        /* E(8,16) generates a hit on step 2 too -- the add must stay an
+         * add (not flip to a removal, as a plain XOR mask would). */
+        euclid_set_k(&st, 8);
+        check_true("forced-on survives k change", euclid_step_active(&st, 2));
+        euclid_toggle_step(&st, 6);
+        euclid_set_k(&st, 4);
+        check_true("forced-off survives k change", !euclid_step_active(&st, 6) && euclid_step_edit(&st, 6) == -1);
+        /* Step 6 is silent either way now, so a push makes it play... */
+        euclid_toggle_step(&st, 6);
+        check_true("toggle on a silent forced-off step forces it on", euclid_step_active(&st, 6) && euclid_step_edit(&st, 6) == 1);
+        /* ...and a second push matches the generated rest again, so the edit goes away entirely. */
+        euclid_toggle_step(&st, 6);
+        check_true("toggle to generated state clears edit", !euclid_step_active(&st, 6) && euclid_step_edit(&st, 6) == 0);
+
+        /* Edits rotate with the pattern: after rotating by -1 (one step
+         * later), the forced step 2 plays on step 3. */
+        euclid_set_rotation(&st, -1);
+        check_true("edit rotates with pattern", euclid_step_active(&st, 3) && euclid_step_edit(&st, 3) == 1
+                                               && euclid_step_edit(&st, 2) == 0);
+        euclid_set_rotation(&st, 0);
+
+        /* n shrink hides edits past the end, n grow brings them back. */
+        euclid_toggle_step(&st, 14);
+        euclid_set_n(&st, 8);
+        check_true("edit inside new n kept", euclid_step_edit(&st, 2) == 1);
+        euclid_set_n(&st, 16);
+        check_true("edit past old n restored on grow", euclid_step_edit(&st, 14) == 1);
+
+        euclid_clear_edits(&st);
+        check_true("clear removes all edits", st.force_on == 0 && st.force_off == 0);
+    }
+
+    {
+        /* Edits over a caller-supplied generator (Turing mode): step 5
+         * is a rest in E(4,16) but "plays" per the external generator. */
+        EuclidChannelState st;
+        euclid_init(&st);
+        euclid_set_n(&st, 16);
+        euclid_set_k(&st, 4);
+
+        euclid_toggle_step_over(&st, 5, true);
+        check_true("toggle_over silences an externally-playing step", euclid_step_edit(&st, 5) == -1);
+        euclid_toggle_step_over(&st, 5, true);
+        check_true("toggle_over back to the generator clears the edit", euclid_step_edit(&st, 5) == 0);
+        euclid_toggle_step_over(&st, 5, false);
+        check_true("toggle_over forces on an externally-silent step", euclid_step_edit(&st, 5) == 1);
+    }
+
     if (g_failures == 0) {
         printf("\nAll tests passed.\n");
         return 0;

@@ -99,22 +99,3 @@ static inline uint8_t key_combo_lock_channel (uint8_t chan) 	{ return ( button_p
 static inline uint8_t key_combo_lock_channel (uint8_t chan) 	{ return (0); }
 #endif
 
-static inline uint8_t key_combo_show_selbus_allows(void) { return (rotary_pressed(rotm_PRESET) \
-																	&& !switch_pressed(FINE_BUTTON) \
-																	&& button_pressed(butm_B_BUTTON)); }
-
-static inline uint8_t key_combo_toggle_selbus_recall(void) { return (rotary_pressed(rotm_PRESET) \
-																	&& !switch_pressed(FINE_BUTTON) \
-																	&& button_pressed(butm_LFOVCA_BUTTON) \
-																	&& button_pressed(butm_B_BUTTON)); }
-
-static inline uint8_t key_combo_enable_selbus_save(void) { return (rotary_pressed(rotm_PRESET) \
-																	&& !switch_pressed(FINE_BUTTON) \
-																	&& button_med_pressed(butm_LFOMODE_BUTTON) \
-																	&& button_pressed(butm_B_BUTTON)); }
-
-static inline uint8_t key_combo_disable_selbus_save(void) { return (rotary_pressed(rotm_PRESET) \
-																	&& !switch_pressed(FINE_BUTTON) \
-																	&& button_pressed(butm_LFOMODE_BUTTON) \
-																	&& button_pressed(butm_B_BUTTON)); }
-

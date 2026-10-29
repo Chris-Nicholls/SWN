@@ -26,7 +26,24 @@ typedef struct DrumVoiceOps {
 	void (*set_decay)(void *state, float decay01);       /* 0..1 -> voice-specific decay/release mapping */
 	void (*set_other)(void *state, float other01);       /* 0..1 -> voice-specific character knob, see per-voice .c comment */
 	size_t state_size;                                   /* bytes to allocate for the opaque state passed to the above */
+	/* Optional, and LAST in the struct on purpose: the plaits voices are
+	 * C++ and initialise this table positionally, so a field inserted
+	 * above would silently shift their function pointers. Left unset it
+	 * is NULL, which means "no stereo image of its own" -- the mix stage
+	 * then uses render() with the usual channel-parity pan. A voice fills
+	 * this in only when it can produce genuinely different L/R content
+	 * without synthesising twice; the FM ring pans its six operators,
+	 * costing six multiply-adds and staying exactly mono-safe. */
+	void (*render_stereo)(void *state, float *outL, float *outR, int n);
 } DrumVoiceOps;
+
+/* mpump/chip/roller families are compiled out when
+ * DRUM_VOICE_DISABLE_MPUMP_CHIP_ROLLER is defined (see Makefile's
+ * INCLUDE_MPUMP_CHIP_ROLLER_DRUMS=0 -- a TEMPORARY, local-size-testing
+ * knob, not for a build you'll load saved presets into: their
+ * kDrumVoiceRegistry rows are dropped too, in drum_voice.c, which shifts
+ * every later voice's preset index). */
+#ifndef DRUM_VOICE_DISABLE_MPUMP_CHIP_ROLLER
 
 /* mpump-style family. */
 extern const DrumVoiceOps drum_voice_mpump_kick;
@@ -40,12 +57,16 @@ extern const DrumVoiceOps drum_voice_mpump_tom;
 extern const DrumVoiceOps drum_voice_mpump_cowbell;
 extern const DrumVoiceOps drum_voice_mpump_clap;
 
+#endif /* DRUM_VOICE_DISABLE_MPUMP_CHIP_ROLLER */
+
 /* Deluge-style family (Phase 2: kick, snare, closed/open hat, cowbell; cymbal TODO). */
 extern const DrumVoiceOps drum_voice_deluge_kick;
 extern const DrumVoiceOps drum_voice_deluge_snare;
 extern const DrumVoiceOps drum_voice_deluge_closed_hat;
 extern const DrumVoiceOps drum_voice_deluge_open_hat;
 extern const DrumVoiceOps drum_voice_deluge_cowbell;
+
+#ifndef DRUM_VOICE_DISABLE_MPUMP_CHIP_ROLLER
 
 /* Chiptune (NES APU) family. */
 extern const DrumVoiceOps drum_voice_chip_kick;
@@ -65,10 +86,31 @@ extern const DrumVoiceOps drum_voice_roller_crash;
 extern const DrumVoiceOps drum_voice_roller_perc;
 extern const DrumVoiceOps drum_voice_roller_rimshot;
 
+#endif /* DRUM_VOICE_DISABLE_MPUMP_CHIP_ROLLER */
+
 /* Plaits (Mutable Instruments) drum engines. */
 extern const DrumVoiceOps drum_voice_plaits_kick;
 extern const DrumVoiceOps drum_voice_plaits_snare;
 extern const DrumVoiceOps drum_voice_plaits_hihat;
+
+/* PhISEM-style stochastic particle voices (Perry Cook). */
+extern const DrumVoiceOps drum_voice_phisem_shaker;
+
+/* Six FM operators in a feedback ring -- inharmonic density from six
+ * oscillators and no delay memory, the only cymbal experiment here that
+ * fits the per-voice state budget. Stereo via per-operator panning. */
+extern const DrumVoiceOps drum_voice_fm_ring;
+
+/* Captured-wavetable family: built from real acoustic recordings sliced
+ * into 512-sample tables (see drum_capture_dsp.h and
+ * drum_prototype/render_wavetable_drums.py), unlike every other family
+ * above which is fully procedural. */
+extern const DrumVoiceOps drum_voice_capture_crash;
+extern const DrumVoiceOps drum_voice_capture_crash_shiny;
+extern const DrumVoiceOps drum_voice_capture_kick_beef;
+extern const DrumVoiceOps drum_voice_capture_kick_live;
+extern const DrumVoiceOps drum_voice_capture_snare_real;
+extern const DrumVoiceOps drum_voice_capture_snare_roomy;
 
 /* Fixed per-channel roles -- see kChannelCategory in drum_ui.c for the
  * channel -> category mapping (channels E and F both map to
@@ -99,6 +141,9 @@ typedef enum DrumVoiceEngine {
 	DRUM_ENGINE_CHIP,
 	DRUM_ENGINE_ROLLER,
 	DRUM_ENGINE_PLAITS,
+	DRUM_ENGINE_PHISEM,
+	DRUM_ENGINE_CAPTURE,
+	DRUM_ENGINE_FM,
 	NUM_DRUM_ENGINES,
 } DrumVoiceEngine;
 
@@ -108,15 +153,38 @@ typedef enum DrumVoiceEngine {
  * voices only at the end; never reorder or remove an entry, or old
  * presets will silently load the wrong sound. `category`/`engine` are
  * pure metadata (not part of the index), safe to edit freely. */
+/* mix_trim: linear gain applied at mixdown (see drum_voice_mix_trim()
+ * below) to correct for perceptual loudness, not sample amplitude --
+ * every voice here is already individually trimmed against clipping,
+ * but a kick's ~60Hz fundamental reads far quieter than a cymbal's
+ * 2-4kHz shimmer at the *same* sample amplitude (equal-loudness
+ * contours), so left at 1.0 across the board the kit reads wildly
+ * uneven no matter how carefully each voice avoids clipping on its
+ * own. Derived offline in drum_prototype/loudness_survey (ITU-R
+ * BS.1770 K-weighted loudness per voice, normalised to the registry's
+ * median, clamped to +-8dB) -- rerun that survey and repaste this
+ * column if a voice's DSP changes enough to shift its own loudness.
+ * Exception: every KICK row carries an extra x2 on top of the surveyed
+ * value, and "capture crash" and "fm ring" an extra x0.5 (by ear --
+ * they read too quiet/loud in the kit), so reapply those when
+ * repasting. */
 typedef struct DrumVoiceEntry {
 	const DrumVoiceOps *ops;
 	const char *name;
 	DrumVoiceCategory category;
 	DrumVoiceEngine engine;
+	float mix_trim;
 } DrumVoiceEntry;
 
 extern const DrumVoiceEntry kDrumVoiceRegistry[];
 extern const uint8_t kNumDrumVoices;
+
+/* 1.0 if ops is NULL or not found -- a no-op trim is a harmless
+ * fallback, same spirit as drum_voice_engine_of()'s DRUM_ENGINE_MPUMP.
+ * Voices reused across two registry rows (plaits hihat under both chat
+ * and ohat) resolve to whichever row's ops pointer is listed first;
+ * both rows carry the same trim so it doesn't matter which. */
+float drum_voice_mix_trim(const DrumVoiceOps *ops);
 
 /* -1 if ops is NULL or not found in the registry (shouldn't happen for
  * any ops actually in use, but callers serializing a preset should

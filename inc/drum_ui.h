@@ -28,17 +28,17 @@
  * B=Snare, C=Closed HH, D=Open HH, E=Other, F=Other). The closed-hat
  * channel firing always chokes (instantly silences) the open-hat
  * channel, same as a real hi-hat's two sounds sharing one cymbal.
- * All six channels' patterns share one fixed bar length (DRUM_BAR_TICKS
- * master-clock ticks); a channel's `n` subdivides that same span into n
- * steps rather than changing how long the loop takes, so e.g. 4 steps
- * and 8 steps both still loop once per bar at clock_rate 1 -- the
- * 8-step channel's individual steps are just half as long, so (all
- * active) it plays twice as many notes per bar as the 4-step one. LFO
- * speed then scales that per-channel: at clock_rate 1 a channel
- * resyncs to step 0 every bar (so same-n channels never drift apart);
- * slower than 1, its own loop spans more than one bar, so it only
- * resyncs every round(1/clock_rate) bars instead of being snapped back
- * before its pattern has played out (see bars_until_resync).
+ * Timing is pulse-counted: the clock input is 4ppqn and DRUM_BAR_TICKS
+ * (32) pulses make one bar; every pattern position is derived from the
+ * pulse count since the last reset (see update_drum_triggers()). The
+ * kit-wide pattern mode (drum_pattern_engine) is euclidean
+ * (polymetric: one step every 2 pulses, each channel wrapping at its
+ * own n, so different n drift apart and meet again at the LCM), Grids
+ * (the original's 32-step drum map, one map step per pulse, one loop
+ * per bar), or Turing Machine (a loop of n random values on the
+ * euclidean step clock: the slider sets how many play, LFO SPEED how
+ * often they re-roll -- see the tm_* fields). LFO speed push+turn then
+ * multiplies/divides that per channel.
  * The ENV OUT jacks double as gate outputs: driven high for
  * DRUM_GATE_TICKS PWM ticks whenever that channel fires (see
  * update_envout_pwm() in envout_pwm.c), in lockstep with the existing
@@ -60,13 +60,17 @@
  * headroom so adding a family doesn't force a re-layout of o_drum_chan;
  * init_drum_ui() asserts at runtime by refusing to bind any voice whose
  * state_size exceeds this. */
-#define DRUM_VOICE_STATE_BYTES	512
+#define DRUM_VOICE_STATE_BYTES	768
 
-/* Master-clock ticks per bar, shared by every channel regardless of its
- * own step count -- see the file header comment. 16 matches the
- * default pattern length (n=16) so a fresh/default kit's step rate
- * equals the incoming clock 1:1, same as before this existed. */
-#define DRUM_BAR_TICKS	16
+/* Clock pulses (4ppqn) per bar, shared by every channel regardless of
+ * its own step count -- see the file header comment. */
+#define DRUM_BAR_TICKS	32
+
+/* Clock pulses per euclidean step at rate 1.
+ * Grids plays one of its 32 map steps per pulse, so its map steps are
+ * 32nds against a 16-step euclidean pattern -- the same relationship the
+ * original Grids has between its drum map and its euclidean mode. */
+#define DRUM_PULSES_PER_STEP	2
 
 typedef struct o_drum_chan {
 	const DrumVoiceOps *ops;			// NULL => channel renders silence
@@ -93,21 +97,22 @@ typedef struct o_drum_chan {
 	 * long since decayed to silence, so there's no audible seam. */
 	float				accent_gain;
 
-	/* 0..1, from rotm_LATITUDE push+turn (sec_DISPPATT). Per-step
-	 * probability that a step gets included in ghost_pattern below --
-	 * a classic ghost note, layered on top of the real pattern rather
-	 * than softening it. See DRUM_GHOST_GAIN for the gain it fires at. */
+	/* 0..1, from rotm_LATITUDE push+turn (sec_DISPPATT). How many of
+	 * the pattern's empty steps get a ghost note -- a classic ghost
+	 * note, layered on top of the real pattern rather than softening
+	 * it. See ghost_threshold() in drum_ui.c for the curve (1.0 = every
+	 * empty step) and DRUM_GHOST_GAIN for the gain it fires at. */
 	float				ghost_amount;
 
-	/* Which steps are ghost hits this bar/lap -- bit i set means step i
-	 * (Euclid: 0..n-1; Grids: 0..31, this channel's own copy even
-	 * though the step position itself is shared) fires a ghost hit if
-	 * it wasn't already a real one. Rerolled once per bar (Euclid) or
-	 * lap (Grids) from ghost_amount rather than fresh every single
-	 * step, so the ghost layer reads as a stable pattern of its own
-	 * instead of a different random sprinkle every time round. See
-	 * update_drum_triggers(). */
-	uint32_t			ghost_pattern;
+	/* One stable random value per step (Euclid: 0..n-1; Grids: 0..31,
+	 * this channel's own copy even though the step position itself is
+	 * shared); an empty step fires a ghost when its value is under the
+	 * current threshold. Only a few are rerolled per lap (see
+	 * mutate_ghost_rand()), so the ghost layer reads as a stable
+	 * pattern of its own that slowly drifts, while turning ghost_amount
+	 * takes effect on the very next step, and turning it up only ever
+	 * adds ghosts. */
+	uint8_t				ghost_rand[32];
 
 	/* 0..255, from OCT turn while in Euclid mode (same control, scale,
 	 * and step size as the shared pattern_chaos it stands in for --
@@ -139,30 +144,30 @@ typedef struct o_drum_chan {
 	 * (sec_DISPERSION/sec_DISPPATT/sec_WTSEL_SPREAD respectively, all
 	 * dead in the old wavetable UI). How much random bipolar offset
 	 * (-amount..+amount) gets added to that param's own base value
-	 * every time this channel fires -- a fresh reroll per hit, not
-	 * held between hits. See apply_random_offsets() in drum_ui.c. */
+	 * every time this channel fires. Not rerolled every hit -- see
+	 * apply_random_offsets() in drum_ui.c: the offset below carries over
+	 * from hit to hit, only rerolled with a probability that scales with
+	 * the amount itself. */
 	float				filter_random;
 	float				decay_random;
 	float				other_random;
 
+	/* The offset currently in force for this hit, rerolled by
+	 * apply_random_offsets() each time the channel fires and held
+	 * (clamped to the current *_random range) on the hits where the
+	 * reroll doesn't trigger. Zeroed whenever its *_random is 0 so a
+	 * stale offset can't linger after the randomisation is dialled out. */
+	float				filter_offset;
+	float				decay_offset;
+	float				other_offset;
+
 	/* Per-channel clock divide/multiply, from rotm_LFOSPEED acting on
 	 * the selected channel only (not global). clock_divmult_id indexes
 	 * the same LFO_DIVMULTS[] ratio table as the rest of the module
-	 * (see calc_divmult_amount()); clock_rate is that ratio and
-	 * step_phase is this channel's own fractional step accumulator,
-	 * advanced by clock_rate once per master-clock tick in
-	 * update_drum_triggers(). */
+	 * (see calc_divmult_amount()); clock_rate is that ratio, applied
+	 * to the pulse count in update_drum_triggers(). */
 	float				clock_divmult_id;
 	float				clock_rate;
-	float				step_phase;
-
-	/* Counts down the number of shared bar-boundaries left before this
-	 * channel's next hard resync (see update_drum_triggers()). A
-	 * slowed-down channel (clock_rate<1) takes more than one bar to
-	 * complete its own n-step loop, so it must not be snapped back to
-	 * step 0 at every single bar boundary -- only at the boundary
-	 * where its own loop actually completes. */
-	uint8_t				bars_until_resync;
 
 	/* Set by the pattern/CV logic in OSC_TIM, consumed (and cleared) by
 	 * the audio ISR just before rendering, so a hit always lands on a
@@ -222,6 +227,31 @@ typedef struct o_drum_chan {
 	 * automation above. */
 	uint8_t				muted;
 
+	/* Turing Machine mode (PATTERN_ENGINE_TURING) -- a loop of n random
+	 * values, one per step, in the same pattern-space indexing as the
+	 * euclidean step edits (so rotation shifts the loop against the
+	 * bar, and shrinking n hides steps rather than losing them). A step
+	 * plays when its value is below the threshold set by tm_density
+	 * (from the slider: 255 = every step, 0 = none), and is re-rolled
+	 * as the playhead leaves it with a probability set by tm_change
+	 * (LFO SPEED turn, the knob position: 0 = locked loop, 1 = every
+	 * step new every pass, cubed in between -- see tm_reroll_prob()).
+	 * The values are also blended toward a per-role metric structure
+	 * by tm_freedom (below) -- see drum_tm_effective(). Seeded
+	 * from the channel's euclidean pattern the first time it enters the
+	 * mode (tm_seeded), then kept -- see drum_ui_tm_seed_unseeded(). */
+	uint8_t				tm_value[EUCLID_MAX_STEPS];
+	uint8_t				tm_density;
+	float				tm_change;
+	uint8_t				tm_seeded;
+
+	/* 0..1, OCT push+turn in Turing mode: how far the loop's values are
+	 * blended from the channel's role structure (0) toward pure random
+	 * (1) -- see drum_tm_effective(). Its own field rather than reusing
+	 * chaos_amount, so it can default to 0.5 without euclidean mode
+	 * inheriting 50% chaos. */
+	float				tm_freedom;
+
 	uint8_t				state[DRUM_VOICE_STATE_BYTES] __attribute__((aligned(8)));
 } o_drum_chan;
 
@@ -246,6 +276,7 @@ typedef enum DrumParamId {
 	DRUM_PARAM_DENSITY,
 	DRUM_PARAM_ROTATION,
 	DRUM_PARAM_STEPS,
+	DRUM_PARAM_CHANGE,		/* Turing mode's re-roll probability, tm_change */
 	NUM_DRUM_PARAMS,
 } DrumParamId;
 
@@ -275,16 +306,45 @@ extern uint8_t		drum_selected_chan;
  * it. */
 extern uint8_t		drum_global_edit_mode;
 
-/* Which pattern algorithm drives the kit, toggled kit-wide by
- * butm_LFOVCA_BUTTON. Grids only has kick/snare/hihat data, so it can
- * only drive channels 0..3 (see drum_chan_grids_part()); the two Other
- * Other stay euclidean in either mode. */
+/* Which pattern algorithm drives the kit, cycled kit-wide by
+ * butm_LFOVCA_BUTTON: polymetric euclidean (the default) -> Grids ->
+ * Turing Machine -- see the file header comment and o_drum_chan's tm_*
+ * fields. Turing runs on the same step clock as euclidean. Grids only has kick/snare/hihat data, so it
+ * can only drive channels 0..3 (see drum_chan_grids_part()); the two
+ * Other channels stay euclidean while in Grids mode. Values are stored
+ * in presets as-is: 0 was the since-removed "squeeze" mode, which
+ * loads as euclidean. */
 enum DrumPatternEngine {
-	PATTERN_ENGINE_EUCLID,
-	PATTERN_ENGINE_GRIDS,
+	PATTERN_ENGINE_GRIDS     = 1,
+	PATTERN_ENGINE_EUCLIDEAN = 2,
+	PATTERN_ENGINE_TURING    = 3,
 };
 
 extern enum DrumPatternEngine	drum_pattern_engine;
+
+/* Seeds the Turing loop of every channel that doesn't have one yet from
+ * its current euclidean pattern, so entering Turing mode first plays
+ * exactly what was already playing. Channels already seeded keep their
+ * loop. Main loop only. */
+void drum_ui_tm_seed_unseeded(void);
+
+/* Turing mode: 0..256 threshold a step's value must be under to play. */
+uint16_t drum_tm_threshold(const o_drum_chan *d);
+
+/* Turing mode: the value playback step `step` is actually compared
+ * against drum_tm_threshold() -- its random value placed within the
+ * channel's role structure, blended back toward pure random by the
+ * channel's tm_freedom. */
+float drum_tm_effective(const o_drum_chan *d, int step);
+
+/* Whether playback step `step` of channel c plays in euclidean/Turing
+ * mode, manual step edits included. */
+uint8_t drum_chan_step_plays(uint8_t c, int step);
+
+/* Call after changing patterns wholesale from outside the UI (preset
+ * load): realigns every channel to its new position without firing the
+ * steps in between. */
+void drum_ui_request_pattern_realign(void);
 
 /* One shared 32-step position for the whole kit (Grids has no
  * per-channel step count), plus its shared X/Y map position, all
@@ -292,6 +352,12 @@ extern enum DrumPatternEngine	drum_pattern_engine;
 extern GridsState	grids_state;
 extern uint8_t		grids_x;
 extern uint8_t		grids_y;
+
+/* The X/Y position Grids actually plays: grids_x/y plus the sphere CV
+ * inputs (see update_grids_xy_cv() in drum_ui.c). grids_x/y stay the
+ * manual (saved) setting. */
+extern volatile uint8_t	grids_x_eff;
+extern volatile uint8_t	grids_y_eff;
 
 /* Shared perturbation amount, 0..255, for Grids only -- edited via a
  * plain turn of the OCT encoder (rotm_OCT/pec_OCT -- otherwise fully
@@ -372,11 +438,36 @@ uint8_t drum_ui_performance_mode(void);
  * landed. */
 uint8_t drum_ui_mute_pending(uint8_t chan);
 
+/* True for DRUM_RESET_LED_MS after each reset input edge -- drives the
+ * LED next to the reset (LFO CV) jack. */
+uint8_t drum_ui_reset_led(void);
+
+/* Playback step (0..n-1 of the selected channel) the browse-encoder
+ * step-edit cursor is on -- see read_pattern_encoder() in drum_ui.c. */
+uint8_t drum_ui_step_edit_cursor(void);
+
 /* Channel currently held down (button_pressed() != RELEASED), or -1 if
  * none -- see assign_cv_target_if_held() in drum_ui.c. Used by
  * display_drum_cv_mode() (led_cont.c), which shows whichever channel's
  * CV mode a hold just routed rather than drum_selected_chan. */
 int8_t drum_ui_held_chan(void);
+
+/* The pattern clock's latest committed pulse, for anything that needs
+ * to line up with the grid outside OSC_TIM (beat repeat, in the audio
+ * ISR). `pulse` counts from the last reset (0 = downbeat), as every
+ * pattern does; `pulse_cycles` is that pulse's edge time (DWT->CYCCNT)
+ * and `period_cycles` the current pulse length (0 = unknown). `valid`
+ * is 0 until the first pulse. Safe to call from any context that can
+ * preempt OSC_TIM: a read that interrupts an update returns the
+ * previous complete snapshot instead. */
+typedef struct {
+	uint32_t	pulse;
+	uint32_t	pulse_cycles;
+	uint32_t	period_cycles;
+	uint8_t		valid;
+} DrumClockSnapshot;
+
+void drum_clock_snapshot(DrumClockSnapshot *out);
 
 /* OSC_TIM: advances every channel's pattern on each master-clock step and
  * arms triggers (or takes them from a plugged CV jack instead). */
@@ -385,3 +476,5 @@ void update_drum_triggers(void);
 /* Audio ISR: renders `n` samples of `chan` into `out` (already filtered
  * and enveloped, unscaled by level). */
 void drum_render_channel(uint8_t chan, float *out, int n);
+/* Stereo path, for voices whose ops->render_stereo is non-NULL. */
+void drum_render_channel_stereo(uint8_t chan, float *outL, float *outR, int n);
