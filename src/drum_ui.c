@@ -1664,13 +1664,6 @@ static void read_cv_param_mod(void)
 	}
 }
 
-/* Bar-tick and the master clock's fractional progress through the
- * current tick, both written once per OSC_TIM tick in
- * update_drum_triggers() below and read (loosely -- a stale-by-one-tick
- * read is imperceptible here) by read_automation() on the main loop to
- * index/interpolate the automation lanes. */
-static volatile uint16_t g_bar_tick  = 0;
-static volatile float    g_clk_frac  = 0.0f;
 
 /* FINE dedicated entirely to automation record/play for this channel's
  * own automation_target (independent of cv_mode -- see that field's
@@ -1933,133 +1926,414 @@ static void schedule_pattern_hit(uint8_t c, float base_gain)
 		fire(c);
 }
 
-/* Below this, a channel's step_phase reads as "just fired" -- close
- * enough to its last natural hit that forcing an immediate extra one
- * right on top of it reads as a double-trigger rather than a clean
- * resync. See reset_all_patterns() below. */
-#define DRUM_RESET_SOFT_MARGIN	0.15f
+/* ── Pulse clock ─────────────────────────────────────────────────────────
+ *
+ * Timing is pulse-counted, never predicted (same model as MI Grids): the
+ * clock input is 4ppqn, DRUM_BAR_TICKS (32) pulses make one bar, and
+ * g_pulse is the index of the most recent pulse since the last reset
+ * (pulse 0 = the first edge after a reset, or after power-up). Every
+ * pattern position is derived from g_pulse directly -- see
+ * pattern_target() -- so nothing accumulates, nothing drifts, and there
+ * is no periodic resync to get wrong.
+ *
+ * The one thing predicted is g_frac, how far through the current pulse
+ * we are (elapsed time / last measured pulse interval), used only to
+ * place the extra steps of a multiplied rate. It's clamped below 1, so a late (or
+ * stopped) clock just holds on the last step instead of running ahead
+ * into the next pulse -- the next real edge always gets to land it.
+ *
+ * Sources: an external clock (CLK jack, or the bus clock if enabled)
+ * feeds raw edges from read_ext_clk(). With nothing patched, pulses are
+ * synthesized here from the internal tempo instead. */
 
-/* LFO CV in as a hard pattern reset: on a rising edge past half scale,
- * every channel jumps straight to step 0 (Grids' shared step included)
- * and the shared bar counter restarts with it, so the whole kit's
- * patterns realign to the first beat together. This used to be a
- * "Global VCA" ducking input (see the removed read_lfo_cv() call in
- * params_lfo.c's update_lfo_params()) -- a continuous duck level and an
- * edge-triggered reset can't both live on the same jack, and the reset
- * is more useful for a drum station. Fires immediately, this same
- * tick, for any channel not already close to its own next hit (see
- * DRUM_RESET_SOFT_MARGIN below) -- it doesn't wait for the next clock
- * tick to land on step 0. */
-static void reset_all_patterns(volatile uint16_t *bar_tick)
+/* How long a clock edge is held before it's committed as a pulse. The
+ * reset input comes in through the ADC path (conditioning at 3kHz) while
+ * the clock is a GPIO polled at 7.2kHz, so a reset sent together with
+ * its clock edge can land a fraction of a millisecond late. Holding
+ * each edge briefly lets that reset still label the edge as pulse 0,
+ * rather than the edge playing whatever step came next and the reset
+ * then only taking effect one pulse late. Costs this much fixed latency
+ * on pattern hits (CV-triggered hits aren't delayed). */
+#define DRUM_CLOCK_GRACE_CYCLES		216000u		/* 1ms at 216MHz */
+
+/* A reset that still arrives after the grace period -- slow input
+ * filtering on the jack, a slow-rising trigger, ADC/poll latency -- but
+ * within this long of the pulse that just played is treated as late for
+ * that pulse rather than early for the next one: see
+ * relabel_as_downbeat(). A quarter of a pulse, capped: anything later
+ * is far more likely a reset sent ahead of the next clock edge. */
+#define DRUM_LATE_RESET_MAX_CYCLES	5400000u	/* 25ms */
+#define DRUM_CYCLES_PER_LFO_TICK	27000.0f	/* lfos.period[] is in 1/8000s ticks */
+
+/* Reset threshold on the raw (unfiltered) LFO CV reading, with
+ * hysteresis -- the FIR-filtered value lags the edge by several ADC
+ * samples, which would eat most of the grace period above. */
+#define DRUM_RESET_HIGH_THRESH		2248.0f	/* centred on the old 2048 threshold */
+#define DRUM_RESET_LOW_THRESH		1848.0f
+
+/* When the last reset edge arrived (ms), for the reset LED -- see
+ * drum_ui_reset_led(). */
+static volatile uint32_t last_reset_ms = 0;
+#define DRUM_RESET_LED_MS	100u
+
+static uint32_t	g_pulse         = 0;
+static uint8_t	g_have_pulse    = 0;	/* nothing plays until the first pulse arrives */
+static uint8_t	g_reset_armed   = 1;	/* next committed pulse is pulse 0 (armed at boot too) */
+static uint32_t	g_pulse_cycles  = 0;	/* DWT timestamp of the latest committed pulse */
+static uint32_t	g_period_cycles = 0;	/* interval used to compute g_frac; 0 = unknown */
+static uint8_t	g_pulse_from_reset = 0;	/* the current pulse was made pulse 0 by a reset */
+static uint8_t	g_pulse_is_restart = 0;	/* the current pulse is the first after the clock (re)started */
+
+/* A late reset while the clock was running: whether it belonged to the
+ * pulse that just played or was a "reset on stop" can only be told from
+ * the next edge -- see update_pulse_clock(). */
+static uint8_t	late_reset_pending = 0;
+
+/* Set by update_pulse_clock() when a late reset turns the new pulse into
+ * pulse 1: update_drum_triggers() then marks every channel as having
+ * already played pulse 0 in full, so only what pulse 1 itself brings
+ * fires. */
+static uint8_t	realign_after_late_reset = 0;
+
+/* Which channels played a real (non-ghost) pattern hit during the
+ * current pulse, and which must skip their next evaluated step -- both
+ * for relabel_as_downbeat(). */
+static uint8_t	chan_hit_this_pulse[NUM_CHANNELS];
+static uint8_t	relabel_suppress[NUM_CHANNELS];
+
+/* Last target (see pattern_target()) each channel has fired, -1 = none
+ * yet. Grids has one shared stepper, so one counter for it. */
+static int64_t	chan_fired[NUM_CHANNELS];
+static int64_t	grids_fired = -1;
+
+/* Clock divide/multiply as an exact integer ratio mul/div, so pattern
+ * positions stay exact integers. LFO_DIVMULTS are all whole multiples
+ * or whole divisions; a CV-driven fractional id snaps to the nearest. */
+static void rate_ratio(float rate, uint32_t *mul, uint32_t *div)
 {
-	*bar_tick = 0;
-
-	/* Both engines advance-then-evaluate (grids_advance()/euclid_advance()
-	 * both increment their step counter before it's read), so landing
-	 * directly on step 0 here would mean the very next advance actually
-	 * evaluates step 1 -- permanently skipping step 0 and playing every
-	 * step one slot early. Parking one step *before* 0 instead, exactly
-	 * like the per-channel do_resync path below already does for
-	 * Euclid, means the very next advance (this same tick, via the
-	 * drain check below) wraps onto 0 correctly. Without this, Grids
-	 * channels stayed one step early forever (nothing else ever
-	 * resyncs them); Euclid channels self-corrected at their own next
-	 * bar boundary, but played one step early for however long that
-	 * took to arrive. */
-	grids_state.step = GRIDS_NUM_STEPS - 1;
-
-	for (uint8_t c = 0; c < NUM_CHANNELS; c++) {
-		o_drum_chan *d = &drum_chan[c];
-
-		d->euclid.current_step = d->euclid.n - 1;
-
-		/* current_step is realigned above either way, so this
-		 * channel's own next natural advance already wraps onto step
-		 * 0 correctly -- if a hit only just landed (step_phase still
-		 * near 0), a soft warp skips forcing a second one right now
-		 * and just lets that next natural advance do the resync
-		 * instead of cramming an extra hit in immediately. Anywhere
-		 * else in the cycle still gets the hard snap, since that's the
-		 * whole point of a reset -- realign now, not at the end of
-		 * whatever's currently in flight. */
-		if (d->step_phase >= DRUM_RESET_SOFT_MARGIN)
-			d->step_phase = 1.0f;
-
-		/* Also resync the divided-clock countdown here, the same way
-		 * the do_resync path recomputes it after firing -- otherwise a
-		 * channel slower than 1x keeps counting down from wherever it
-		 * happened to be, and fires a second, phantom resync of its
-		 * own some bars later on top of this one. */
-		int bars_per_cycle = (d->clock_rate > 0.0f)
-			? (int)(1.0f / d->clock_rate + 0.5f) : 1;
-		if (bars_per_cycle < 1)
-			bars_per_cycle = 1;
-		d->bars_until_resync = (uint8_t)(bars_per_cycle - 1);
+	if (!(rate > 0.0f))
+		rate = 1.0f;
+	if (rate >= 1.0f) {
+		float m = rate + 0.5f;
+		*mul = (m > 64.0f) ? 64u : (uint32_t)m;
+		*div = 1u;
+	} else {
+		float d = 1.0f / rate + 0.5f;
+		*mul = 1u;
+		*div = (d > 1024.0f) ? 1024u : (uint32_t)d;
 	}
 }
 
-static void read_reset_trigger(volatile uint16_t *bar_tick)
+/* floor((g_pulse + frac) * a / b), exactly: the number of grid ticks
+ * since the last reset at a rate of a/b ticks per pulse. Grids steps
+ * once per tick, euclidean once every DRUM_PULSES_PER_STEP ticks. */
+static int64_t pattern_target_at(uint32_t pulse, uint32_t a, uint32_t b, float frac)
 {
-	static uint8_t prev_reset_high = 0;
-	uint8_t reset_high = analog_jack_plugged(LFO_CV) && (analog[LFO_CV].bracketed_val > 2048);
+	uint64_t num = (uint64_t)pulse * a + (uint64_t)(frac * (float)a);
+	return (int64_t)(num / b);
+}
 
-	if (reset_high && !prev_reset_high)
-		reset_all_patterns(bar_tick);
-	prev_reset_high = reset_high;
+static int64_t pattern_target(uint32_t a, uint32_t b, float frac)
+{
+	return pattern_target_at(g_pulse, a, b, frac);
+}
+
+/* Fires at most one step per OSC_TIM tick (trigger_pending is a flag,
+ * not a counter, so two steps in the same tick would collapse into one
+ * hit): catching up after an edge that landed earlier than g_frac
+ * predicted just drains over the next few ticks. A jump backwards, or
+ * further forwards than any clock could legitimately cause (n or the
+ * rate was just edited, or the mode switched), realigns silently
+ * rather than bursting through the skipped steps. */
+static uint8_t take_due_step(int64_t *fired, int64_t target, uint32_t a, uint32_t b)
+{
+	if (target <= *fired) {
+		*fired = target;
+		return 0;
+	}
+	if (target - *fired > (int64_t)(a / b) + 2) {
+		*fired = target;
+		return 0;
+	}
+	(*fired)++;
+	return 1;
+}
+
+/* A reset that arrived too late to label the first pulse after the
+ * clock started (see DRUM_LATE_RESET_MAX_CYCLES) -- a sequencer sending
+ * reset alongside its first clock: make the pulse that just played
+ * pulse 0 after the fact, and have every channel re-evaluate its step 0
+ * right away. A channel whose downbeat is a hit plays it now, a few ms
+ * late, instead of the whole kit running a pulse behind (with the first
+ * note doubled) until the next reset. A channel that already played a
+ * real hit on this pulse skips that re-evaluation, so the downbeat
+ * never doubles up. */
+static void relabel_as_downbeat(void)
+{
+	g_pulse = 0;
+	g_pulse_from_reset = 1;
+	for (uint8_t c = 0; c < NUM_CHANNELS; c++) {
+		relabel_suppress[c] = chan_hit_this_pulse[c];
+		chan_fired[c] = -1;
+	}
+	grids_fired = -1;
+}
+
+/* Polls the reset input and the clock source, and commits pulses. Pulse
+ * 0 restarts every pattern from its own step 0 on that same pulse --
+ * the reset itself is silent (like Grids and MIDI Start), it just
+ * labels the next pulse as the downbeat. Returns 1 if a pulse was
+ * committed this tick. */
+static uint8_t update_pulse_clock(void)
+{
+	static uint32_t	seen_edge_count = 0;
+	static uint8_t	edge_pending = 0;
+	static uint32_t	pending_cycles = 0;
+	static uint8_t	int_running = 0;
+	static uint32_t	int_edge_cycles = 0;
+	static uint8_t	reset_high = 0;
+
+	uint32_t now = DWT->CYCCNT;
+	uint8_t use_edges = jack_plugged(CLK_SENSE) || lfos.use_ext_clock;
+	uint8_t reset_edge = 0;
+
+	if (analog_jack_plugged(LFO_CV)) {
+		float v = analog[LFO_CV].raw_val;
+		if (!reset_high && v > DRUM_RESET_HIGH_THRESH) {
+			reset_high = 1;
+			reset_edge = 1;
+		} else if (reset_high && v < DRUM_RESET_LOW_THRESH) {
+			reset_high = 0;
+		}
+	} else {
+		reset_high = 0;
+	}
+
+	/* Read count+timestamp as a consistent pair: read_ext_clk() runs in
+	 * a higher-priority ISR and can land between the two reads. */
+	uint32_t edge_count, edge_cycles;
+	do {
+		edge_count  = ext_clk_edge_count;
+		edge_cycles = ext_clk_edge_cycles;
+	} while (edge_count != ext_clk_edge_count);
+
+	uint32_t period = 0;
+
+	if (use_edges) {
+		int_running = 0;
+		if (edge_count != seen_edge_count) {
+			edge_pending   = 1;
+			pending_cycles = edge_cycles;
+		}
+		period = ext_clk_period_cycles;
+	} else {
+		/* Internal tempo: whatever the global clock's period is (the
+		 * last external tempo, or LFO_INIT_PERIOD). A reset restarts
+		 * it, so the downbeat lands right now rather than whenever
+		 * the free-running internal pulse next comes round. */
+		float p = lfos.period[GLO_CLK] * DRUM_CYCLES_PER_LFO_TICK;
+		period = (p >= 216000.0f && p < 2.0e9f) ? (uint32_t)p : 216000000u;
+
+		if (!int_running || reset_edge) {
+			int_running = 1;
+			int_edge_cycles = now;
+			edge_pending = 1;
+			pending_cycles = now;
+		} else if ((now - int_edge_cycles) >= period) {
+			int_edge_cycles += period;
+			if ((now - int_edge_cycles) >= period)
+				int_edge_cycles = now;		/* fell badly behind (tempo change) -- don't burst */
+			edge_pending = 1;
+			pending_cycles = int_edge_cycles;
+		}
+	}
+	seen_edge_count = edge_count;
+
+	uint8_t committed = 0;
+
+	/* A reset labels the next pulse as the downbeat -- including an edge
+	 * still in its grace period. If no edge is pending but one played
+	 * only just now, the reset is late for that one instead: see
+	 * relabel_as_downbeat(). */
+	if (reset_edge) {
+		last_reset_ms = HAL_GetTick() / TICKS_PER_MS;
+		if (!last_reset_ms)
+			last_reset_ms = 1;
+
+		uint32_t window = g_period_cycles ? g_period_cycles / 4u : DRUM_LATE_RESET_MAX_CYCLES;
+		if (window > DRUM_LATE_RESET_MAX_CYCLES)
+			window = DRUM_LATE_RESET_MAX_CYCLES;
+
+		if (use_edges && !edge_pending && g_have_pulse && !g_pulse_from_reset
+		    && (now - g_pulse_cycles) < window) {
+			if (g_pulse_is_restart) {
+				relabel_as_downbeat();
+				committed = 1;		/* so bar-start work (cued mutes) runs for the new downbeat */
+			} else {
+				/* Mid-run: either late for this pulse, or a "reset on
+				 * stop" sent just after the last clock. Decided at the
+				 * next edge (see the commit below). */
+				late_reset_pending = 1;
+			}
+		} else {
+			g_reset_armed = 1;
+		}
+	}
+	uint32_t grace = use_edges ? DRUM_CLOCK_GRACE_CYCLES : 0u;
+
+	if (edge_pending && (now - pending_cycles) >= grace) {
+		edge_pending = 0;
+		committed = 1;
+
+		/* First edge after a stop (or ever): more than 1.5 pulses since
+		 * the last one, judged against the tempo before this edge. */
+		uint8_t restart = !g_have_pulse || g_period_cycles == 0
+		               || (pending_cycles - g_pulse_cycles) > g_period_cycles + g_period_cycles / 2u;
+
+		if (late_reset_pending && !g_reset_armed) {
+			/* On tempo: the late reset was for the pulse that just
+			 * played, so this is pulse 1. After a gap: the clock
+			 * stopped in between, so it was a reset on stop and this
+			 * is the downbeat. */
+			if (restart)
+				g_reset_armed = 1;
+			else
+				realign_after_late_reset = 1;
+		}
+		late_reset_pending = 0;
+
+		g_pulse_from_reset = g_reset_armed;
+		g_pulse_is_restart = restart;
+		if (g_reset_armed || !g_have_pulse) {
+			g_reset_armed = 0;
+			g_pulse = 0;
+			for (uint8_t c = 0; c < NUM_CHANNELS; c++)
+				chan_fired[c] = -1;
+			grids_fired = -1;
+		} else if (realign_after_late_reset) {
+			g_pulse = 1;
+		} else {
+			g_pulse++;
+		}
+		for (uint8_t c = 0; c < NUM_CHANNELS; c++) {
+			chan_hit_this_pulse[c] = 0;
+			relabel_suppress[c] = 0;
+		}
+		g_have_pulse    = 1;
+		g_pulse_cycles  = pending_cycles;
+		g_period_cycles = period;
+	}
+
+	if (use_edges)
+		g_period_cycles = period;
+
+	return committed;
+}
+
+/* Seqlock-published copy of the pulse clock for drum_clock_snapshot():
+ * odd seq = an update is in progress. Only OSC_TIM writes; readers are
+ * higher-priority ISRs that can interrupt it but never the reverse, so
+ * a reader that sees an odd seq just falls back to its last good copy. */
+static volatile uint32_t		clk_pub_seq = 0;
+static volatile DrumClockSnapshot	clk_pub;
+
+static void publish_clock(void)
+{
+	clk_pub_seq++;
+	clk_pub.pulse         = g_pulse;
+	clk_pub.pulse_cycles  = g_pulse_cycles;
+	clk_pub.period_cycles = g_period_cycles;
+	clk_pub.valid         = g_have_pulse;
+	clk_pub_seq++;
+}
+
+void drum_clock_snapshot(DrumClockSnapshot *out)
+{
+	static DrumClockSnapshot last;
+
+	if ((clk_pub_seq & 1u) == 0) {
+		last.pulse         = clk_pub.pulse;
+		last.pulse_cycles  = clk_pub.pulse_cycles;
+		last.period_cycles = clk_pub.period_cycles;
+		last.valid         = clk_pub.valid;
+	}
+	*out = last;
+}
+
+static float current_pulse_frac(uint32_t now)
+{
+	if (!g_have_pulse || g_period_cycles == 0)
+		return 0.0f;
+	float f = (float)(now - g_pulse_cycles) / (float)g_period_cycles;
+	if (f < 0.0f)
+		f = 0.0f;
+	if (f > 0.999f)
+		f = 0.999f;
+	return f;
+}
+
+/* Grids X/Y CV: the sphere navigate CV (WBROWSE_CV) adds to X and the
+ * sphere select CV (WTSEL_CV) to Y -- the same pairing as the encoder
+ * (turn = X, push+turn = Y) -- the way the original Grids sums its X/Y
+ * CVs with its knobs: the manual position is the base, the CV sweeps
+ * from there, clamped at the map's edge. Unplugged (or at 0V) it's
+ * exactly the manual setting, and the CV never touches the saved
+ * grids_x/y. Computed here in OSC_TIM rather than with the other CV
+ * routing on the main loop, so it keeps working in performance mode. */
+static uint8_t grids_axis_with_cv(uint8_t manual, uint8_t jack)
+{
+	if (!analog_jack_plugged(jack))
+		return manual;
+	float cv01 = _CLAMP_F(analog[jack].lpf_val / 4095.0f, 0.0f, 1.0f);
+	return (uint8_t)_CLAMP_I32((int32_t)manual + (int32_t)(cv01 * 255.0f + 0.5f), 0, 255);
+}
+
+static void update_grids_xy_cv(void)
+{
+	grids_x_eff = grids_axis_with_cv(grids_x, WBROWSE_CV);
+	grids_y_eff = grids_axis_with_cv(grids_y, WTSEL_CV);
+}
+
+uint8_t drum_ui_reset_led(void)
+{
+	return last_reset_ms && ((HAL_GetTick() / TICKS_PER_MS) - last_reset_ms) < DRUM_RESET_LED_MS;
+}
+
+/* CV-triggered hit with velocity from the trigger's height. The ADC can
+ * catch a trigger mid-rise on the tick it first crosses the threshold,
+ * so the hit waits one OSC_TIM tick (~0.55ms) and uses the higher of
+ * the two readings as the trigger's height. */
+static void handle_cv_trigger(uint8_t c, float cv, uint8_t rising)
+{
+	static uint8_t	wait[NUM_CHANNELS];
+	static float	peak[NUM_CHANNELS];
+
+	if (wait[c]) {
+		wait[c] = 0;
+		float h = (cv > peak[c]) ? cv : peak[c];
+		float v = (h - DRUM_CV_TRIG_THRESHOLD) / (DRUM_CV_VEL_FULL - DRUM_CV_TRIG_THRESHOLD);
+		drum_chan[c].accent_gain = DRUM_CV_VEL_MIN_GAIN
+		                         + (1.0f - DRUM_CV_VEL_MIN_GAIN) * _CLAMP_F(v, 0.0f, 1.0f);
+		fire(c);
+	} else if (rising) {
+		peak[c] = cv;
+		wait[c] = 1;
+	}
 }
 
 void update_drum_triggers(void)
 {
-	static float	prev_clk_pos = 0.0f;
 	static uint8_t	prev_cv_high[NUM_CHANNELS];
 
-	/* The global clock's cycle position is advanced by update_lfos() off
-	 * the recovered external/internal clock; a wrap back to ~0 is one
-	 * master-clock tick, and DRUM_BAR_TICKS of those make up one shared
-	 * bar. Each channel advances its own pattern by (n / DRUM_BAR_TICKS)
-	 * steps per master tick -- fractional, accumulated in step_phase --
-	 * so every channel's n-step pattern takes exactly one bar at
-	 * clock_rate 1 regardless of n, and clock_rate then scales that
-	 * per-channel on top (LFO speed), independent of every other
-	 * channel.
-	 *
-	 * That per-channel step_phase is still float-accumulated, so it can
-	 * drift out of sync with the other channels over time (e.g. editing
-	 * n and changing it back doesn't necessarily land step_phase back
-	 * where it started). To guarantee "same n -> same step, always" for
-	 * channels running at the same rate, each channel is hard-resynced
-	 * to step 0 on a shared bar boundary -- but only the boundary where
-	 * its OWN loop actually completes (every round(1/clock_rate) bars),
-	 * not every single one: a channel slowed to half speed takes two
-	 * bars to play out its pattern, and snapping it back to step 0 at
-	 * the end of the first bar would silently cancel the slowdown.
-	 *
-	 * This function runs every OSC_TIM tick (~1.8kHz), not just on a
-	 * clk_step -- that matters below. */
-	float clk_pos = lfos.cycle_pos[GLO_CLK];
-	uint8_t clk_tick = (clk_pos < prev_clk_pos);
-	prev_clk_pos = clk_pos;
-	g_clk_frac = clk_pos;	/* read by read_automation() on the main loop for lane interpolation */
+	uint8_t pulse = update_pulse_clock();
+	float frac = current_pulse_frac(DWT->CYCCNT);
+	publish_clock();
+	update_grids_xy_cv();
 
-	read_reset_trigger(&g_bar_tick);
+	g_bar_tick = (uint16_t)(g_pulse % DRUM_BAR_TICKS);
+	g_clk_frac = frac;
 
-	if (pattern_resync_pending) {
-		pattern_resync_pending = 0;
-		reset_all_patterns(&g_bar_tick);
-	}
-
-	/* If a clock cable is plugged in but has gone quiet, read_ext_clk()
-	 * clears lfos.use_ext_clock after its own timeout (2x the last
-	 * period with no edge) -- but cycle_pos[GLO_CLK] keeps free-running
-	 * on the last known tempo regardless, so without this check the
-	 * pattern would keep playing forever even with the clock stopped
-	 * or unplugged mid-performance. Nothing patched at all is
-	 * unaffected: that's just this module's ordinary internal-tempo
-	 * free-run, not a "clock stopped" condition. */
-	uint8_t clock_present = !jack_plugged(CLK_SENSE) || lfos.use_ext_clock;
-	uint8_t clk_step = clk_tick && clock_present;
-
-	uint8_t bar_start = clk_step && (g_bar_tick == 0);
+	uint8_t bar_start = pulse && (g_pulse % DRUM_BAR_TICKS) == 0;
 
 	if (bar_start) {
 		/* A FINE+press mute toggle cued in performance mode lands here,
@@ -2073,34 +2347,31 @@ void update_drum_triggers(void)
 		}
 	}
 
-	/* Grids shares one 32-step position across all its parts, so it
-	 * advances once here rather than per-channel -- none of the
-	 * euclidean bar-sync machinery below applies to it. It does share
-	 * the same fractional step_phase/drain-one-per-tick technique as
-	 * the euclidean channels though (grids_clock_rate, shared like x/y
-	 * rather than per-channel), for the same reason: bursting several
-	 * due steps in the same instant would collapse into one hit. */
+	uint8_t realign = pattern_realign_pending;
+	pattern_realign_pending = 0;
+
+	/* See realign_after_late_reset: everything up to the end of pulse 0
+	 * counts as played, so pulse 1 fires exactly what it would have if
+	 * the reset had arrived on time. */
+	uint8_t late_reset_realign = realign_after_late_reset;
+	realign_after_late_reset = 0;
+
+	/* Grids shares one position across all its parts, so it advances
+	 * once here rather than per-channel: one map step per pulse, so all
+	 * 32 steps of the drum map play and the pattern loops once per
+	 * 32-pulse bar. (The original at 4ppqn moves two steps per pulse and
+	 * skips the odd ones -- deliberately not done here.) */
 	uint8_t grids_advanced = 0;
-	if (drum_pattern_engine == PATTERN_ENGINE_GRIDS) {
-		if (clk_step) {
-			/* Guards against a bad grids_clock_rate (NaN, zero,
-			 * negative) permanently freezing the shared stepper --
-			 * every `grids_step_phase >= 1.0f` compare below would
-			 * silently be false forever otherwise, with no crash to
-			 * signal it. Self-heals the source too, not just this
-			 * tick, so a bad value doesn't have to be caught here on
-			 * every single tick from then on. `!(rate > 0.0f)` catches
-			 * NaN as well as <= 0, since every comparison against NaN
-			 * is false. */
-			if (!(grids_clock_rate > 0.0f) || grids_clock_rate > 64.0f)
-				grids_clock_rate = 1.0f;
-			grids_step_phase += grids_clock_rate;
-			if (grids_step_phase > 64.0f)
-				grids_step_phase = 64.0f;
-		}
-		if (grids_step_phase >= 1.0f) {
-			grids_step_phase -= 1.0f;
-			grids_advance(&grids_state);
+	if (drum_pattern_engine == PATTERN_ENGINE_GRIDS && g_have_pulse) {
+		uint32_t mul, div;
+		rate_ratio(grids_clock_rate, &mul, &div);
+		int64_t target = pattern_target(mul, div, frac);
+		if (late_reset_realign)
+			grids_fired = pattern_target_at(0, mul, div, 0.999f);
+		if (realign) {
+			grids_fired = target;
+		} else if (take_due_step(&grids_fired, target, mul, div)) {
+			grids_set_step(&grids_state, (uint8_t)(grids_fired % GRIDS_NUM_STEPS));
 			grids_advanced = 1;
 		}
 	}
@@ -2139,12 +2410,6 @@ void update_drum_triggers(void)
 		if (grids_part >= 0) {
 			uint8_t out_level = 0;
 
-			/* grids_advanced, not clk_step -- at a multiplied
-			 * grids_clock_rate the shared stepper can advance more
-			 * than once per master-clock tick (spread across
-			 * subsequent OSC_TIM ticks, see above), and each of those
-			 * advances needs its own trigger evaluation or the
-			 * in-between steps would be silently skipped. */
 			if (grids_advanced) {
 				float density_frac = channel_density_frac(d, grids_part);
 
@@ -2194,100 +2459,106 @@ void update_drum_triggers(void)
 			continue;
 		}
 
-		if (clk_step) {
-			uint8_t do_resync = 0;
+		/* Euclidean channels: one step every DRUM_PULSES_PER_STEP grid
+		 * ticks, wrapping at n (so different n drift against each other
+		 * and meet again at the LCM). In Grids mode the two Other
+		 * channels, which have no Grids data, run this way too.
+		 * Everything is counted from the last reset. */
+		uint8_t chaos_flip = 0;
+		uint8_t downbeat = 0;
+		uint8_t accent = 0;
 
-			if (bar_start) {
-				if (d->bars_until_resync == 0) {
-					do_resync = 1;
-					int bars_per_cycle = (d->clock_rate > 0.0f)
-						? (int)(1.0f / d->clock_rate + 0.5f) : 1;
-					if (bars_per_cycle < 1)
-						bars_per_cycle = 1;
-					d->bars_until_resync = (uint8_t)(bars_per_cycle - 1);
+		if (g_have_pulse) {
+			uint32_t n = (uint32_t)d->euclid.n;
+			uint32_t mul, div;
+			rate_ratio(d->clock_rate, &mul, &div);
+
+			/* This channel's own grid ticks: one per pulse at rate 1,
+			 * subdivided/stretched by its rate. */
+			int64_t target = pattern_target(mul, div, frac);
+			if (late_reset_realign)
+				chan_fired[c] = pattern_target_at(0, mul, div, 0.999f);
+
+			if (realign) {
+				chan_fired[c] = target;
+			} else if (n > 0 && take_due_step(&chan_fired[c], target, mul, div)
+			           && (chan_fired[c] % DRUM_PULSES_PER_STEP) == 0) {
+				int step = (int)((chan_fired[c] / DRUM_PULSES_PER_STEP) % n);
+				d->euclid.current_step = step;
+
+				/* This channel's own pattern is restarting -- drift
+				 * which steps are ghost hits for the lap about to
+				 * begin, same as Grids does on its own lap wrap. */
+				if (step == 0) {
+					mutate_ghost_rand(d, (uint8_t)n);
+					downbeat = 1;
+				}
+
+				if (drum_pattern_engine == PATTERN_ENGINE_TURING) {
+					/* Plays if its effective value (see drum_tm_effective())
+					 * is under the threshold (unless edited); the strongest
+					 * quarter of the playing range accents -- with any
+					 * structure dialled in, that's the role's strong beats. Then, as the playhead leaves it, re-rolled
+					 * with probability tm_reroll_prob() -- the value used
+					 * this pass is already decided, the new one plays next
+					 * lap. */
+					uint8_t idx = tm_index(&d->euclid, step);
+					float t = (float)drum_tm_threshold(d);
+					float v = drum_tm_effective(d, step);
+					int edit = euclid_step_edit(&d->euclid, step);
+
+					pattern_hit = edit ? (edit > 0) : (v < t);
+					accent = !edit && (v * 4.0f < t);
+
+					if (d->tm_change > 0.0f && humanize_rand01() < tm_reroll_prob(d))
+						d->tm_value[idx] = (uint8_t)(humanize_rand01() * 255.999f);
 				} else {
-					d->bars_until_resync--;
+					pattern_hit = euclid_step_active(&d->euclid, step);
+					accent = downbeat;
+				}
+				ghost_hit = ghost_step(d, (uint8_t)step, ghost_threshold(d, channel_density_frac(d, -1)));
+
+				/* Chaos: symmetric flip of this tick's fire decision --
+				 * borrowed from Grids, where a chaos-perturbed level can
+				 * land either side of its threshold. An active step can
+				 * go silent, a silent one can fire (at DRUM_UNACCENT_GAIN,
+				 * not the ghost gain -- this is meant to read as "the
+				 * pattern itself varied", not a soft ornament on top of
+				 * it, which is ghost's job below). Per-channel, unlike
+				 * Grids' one shared pattern_chaos -- see chaos_amount's
+				 * doc comment in drum_ui.h. Scaled by this channel's own
+				 * density (k/n), same reasoning as ghost -- a near-empty
+				 * pattern (k near 0) shouldn't flip nearly as often as a
+				 * dense one, and a fully silent one (k==0) never flips. */
+				if (d->chaos_amount > 0 && drum_pattern_engine != PATTERN_ENGINE_TURING &&
+				    humanize_rand01() < (float)d->chaos_amount / 255.0f * channel_density_frac(d, -1)) {
+					pattern_hit = !pattern_hit;
+					chaos_flip = 1;
+				}
+
+				/* Ghost: an extra quiet hit on a step that still isn't
+				 * firing after the chaos flip above -- from the stable,
+				 * slowly drifting ghost_rand values, not a fresh roll every
+				 * single step. */
+				if (pattern_hit)
+					ghost_hit = 0;
+
+				/* Late-reset downbeat this channel already covered --
+				 * see relabel_as_downbeat(). */
+				if (relabel_suppress[c]) {
+					relabel_suppress[c] = 0;
+					pattern_hit = 0;
+					ghost_hit = 0;
 				}
 			}
-
-			if (do_resync) {
-				/* Force the *next* advance below to land exactly on
-				 * step 0: parking current_step one before it and
-				 * step_phase at exactly 1.0 guarantees precisely one
-				 * euclid_advance() call, through the same single
-				 * mechanism every other step uses (no separate
-				 * explicit-fire path to double-count against). */
-				d->euclid.current_step = d->euclid.n - 1;
-				d->step_phase = 1.0f;
-
-				/* This channel's own pattern is restarting -- mutate
-				 * which steps are ghost hits for the lap about to
-				 * begin, same as Grids does on its own lap wrap. Tied
-				 * to do_resync (this channel's own loop boundary), not
-				 * the shared bar_start, so a slowed-down channel's
-				 * ghost layer holds for its whole (possibly
-				 * multi-bar) loop rather than reshuffling mid-pattern.
-				 * Scaled by this channel's own density (k/n) -- see
-				 * channel_density_frac()'s doc comment. */
-				d->ghost_pattern = mutate_ghost_pattern(
-					d->ghost_pattern, d->ghost_amount * channel_density_frac(d, -1), (uint8_t)d->euclid.n);
-			} else {
-				d->step_phase += (d->euclid.n / (float)DRUM_BAR_TICKS) * d->clock_rate;
-				/* A sustained clock_rate faster than this channel can
-				 * drain via the one-step-per-OSC_TIM-tick loop below
-				 * would otherwise grow step_phase without bound. */
-				if (d->step_phase > 64.0f)
-					d->step_phase = 64.0f;
-			}
-		}
-
-		/* Drain at most one due step per call (every OSC_TIM tick, not
-		 * just on a clk_step) rather than bursting through all of them
-		 * in one go: a fast clock_rate can queue up several steps on a
-		 * single clk_step, and firing them all in the same instant
-		 * would collapse into a single audible hit (trigger_pending is
-		 * a flag, not a counter) instead of the intended rapid-fire
-		 * notes. Spreading the drain across the ~1.8kHz ticks between
-		 * master-clock pulses gives them real, if tight, spacing. */
-		uint8_t chaos_flip = 0;
-
-		if (d->step_phase >= 1.0f) {
-			d->step_phase -= 1.0f;
-			pattern_hit = euclid_advance(&d->euclid);
-
-			/* Chaos: symmetric flip of this step's fire decision --
-			 * borrowed from Grids, where a chaos-perturbed level can
-			 * land either side of its threshold. An active step can
-			 * go silent, a silent one can fire (at DRUM_UNACCENT_GAIN,
-			 * not the ghost gain -- this is meant to read as "the
-			 * pattern itself varied", not a soft ornament on top of
-			 * it, which is ghost's job below). Per-channel, unlike
-			 * Grids' one shared pattern_chaos -- see chaos_amount's
-			 * doc comment in drum_ui.h. Scaled by this channel's own
-			 * density (k/n), same reasoning as ghost -- a near-empty
-			 * pattern (k near 0) shouldn't flip nearly as often as a
-			 * dense one, and a fully silent one (k==0) never flips. */
-			if (d->chaos_amount > 0 &&
-			    humanize_rand01() < (float)d->chaos_amount / 255.0f * channel_density_frac(d, -1)) {
-				pattern_hit = !pattern_hit;
-				chaos_flip = 1;
-			}
-
-			/* Ghost: an extra quiet hit on a step that still isn't
-			 * firing after the chaos flip above -- from the stable,
-			 * once-per-lap ghost_pattern rolled in do_resync above,
-			 * not a fresh roll every single step. */
-			if (!pattern_hit && ((d->ghost_pattern >> d->euclid.current_step) & 1u))
-				ghost_hit = 1;
 		}
 
 		if (cv_override) {
-			if (cv_high && !prev_cv_high[c])
-				fire(c);
+			handle_cv_trigger(c, cv, cv_high && !prev_cv_high[c]);
 		} else if (pattern_hit) {
 			/* Euclid's own accent: the first step of the pattern
-			 * (current_step wraps to 0 right after euclid_advance())
-			 * reads as the downbeat and fires loud, same binary split
+			 * reads as the downbeat and fires loud (Turing: the
+			 * loop's strongest steps instead), same binary split
 			 * Grids already has -- everything else, including a
 			 * chaos-flipped-on step, fires normal. */
 			float base_gain = (!chaos_flip && accent) ? DRUM_ACCENT_GAIN : DRUM_UNACCENT_GAIN;
@@ -2299,9 +2570,6 @@ void update_drum_triggers(void)
 
 		prev_cv_high[c] = cv_high;
 	}
-
-	if (clk_step)
-		g_bar_tick = (g_bar_tick + 1) % DRUM_BAR_TICKS;
 }
 
 /* ── Audio ─────────────────────────────────────────────────────────────── */
