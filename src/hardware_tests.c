@@ -47,7 +47,6 @@
 #include "external_flash_layout.h"
 #include "timekeeper.h"
 #include "envout_pwm.h"
-#include "sphere_flash_io.h"
 
 #include <math.h>
 
@@ -126,7 +125,6 @@ void do_hardware_test(void)
 	{
 		factory_reset_all_calibrations();
 		factory_reset();
-		restore_factory_spheres_to_extflash();
 	}
 	//Animate success and force a hard reboot
 	while (1) {
@@ -532,6 +530,13 @@ void test_env_outs(void)
 
 }
 
+// Reading of a 1V/oct or transpose jack as its distance from 0V, whichever
+// range that jack is set to: a bipolar range reads 2048 at 0V, not 0
+static float hires_adc_dist_from_0V(uint8_t adc_id)
+{
+	return hires_adc_is_bipolar(adc_id) ? fabsf(hires_adc_raw[adc_id] - 2048.0f) : hires_adc_raw[adc_id];
+}
+
 // Turn all lights off
 // Turn on LFO LEDs and inner ring 1 blue
 // Init the ADC chips
@@ -576,7 +581,7 @@ void test_ext_adc(void)
 	num_failed = 0;
 	for (uint8_t adc_id = 0; adc_id < NUM_HIRES_ADCS; adc_id++){
 		//if (hires_adc_raw[adc_id] < 2000 || hires_adc_raw[adc_id] > 2100) LEDDriver_setRGBLED_RGB(ledstring_map[adc_id], 1023, 0, 0);
-		if (hires_adc_raw[adc_id] > 10) {
+		if (hires_adc_dist_from_0V(adc_id) > 10) {
 			num_failed++;
 			LEDDriver_setRGBLED_RGB(adc_id == 6 ? ledm_INRING1 : ledstring_map[adc_id], 1023, 0, 0);
 		} else 
@@ -665,7 +670,7 @@ void test_input_jacks(void)
 
 			else if (test_id<=TRANSPOSE_JACK_ADC)  //0..6
 			{
-				adc_val = hires_adc_raw[test_id];
+				adc_val = hires_adc_dist_from_0V(test_id);
 				adc_5V_val = 1800;
 				jack_switch = read_switch_state(&(analog[test_id].plug_sense_switch));
 			}

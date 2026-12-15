@@ -120,6 +120,34 @@ enum LEDDriverErrors LEDDriver_reset_chip(uint8_t driverAddr)
 	return LEDDRIVER_NO_ERR;
 }
 
+// Returns the LEDn_ON_L, ON_H, OFF_L, OFF_H registers for one LED element,
+// packed little-endian so they can be written to the chip as-is.
+//
+// Each element turns on at a different point in the PWM cycle. If every
+// element turned on at count 0, each chip would switch all its LEDs on at
+// once every PWM cycle (~200Hz), and that current step couples into the
+// audio outputs through the shared ground as a buzz. Bit-reversing the
+// element number puts the R, G and B of each LED far apart in phase.
+uint32_t LEDDriver_pwm_word(uint8_t led_element_number, uint16_t brightness)
+{
+	static const uint8_t bitrev4[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+	uint32_t on;
+
+	on = bitrev4[led_element_number % NUM_LEDS_PER_CHIP] * (4096 / NUM_LEDS_PER_CHIP);
+
+	if (brightness == 0)	return on | (PCA9685_FULL_ON_OFF << 16); // ON and OFF counts must never be equal
+	if (brightness >= 4096)	return on | PCA9685_FULL_ON_OFF;
+	return on | (((on + brightness) & 0x0FFF) << 16);
+}
+
+static void pack_pwm_word(uint8_t *data, uint32_t word)
+{
+	data[0] = word & 0xFF;
+	data[1] = (word >> 8) & 0xFF;
+	data[2] = (word >> 16) & 0xFF;
+	data[3] = word >> 24;
+}
+
 
 // Sets the brightness value of a single LED
 // led_element_number==0 is PWM pin 0 of PCA9685 chip with address 0
@@ -143,10 +171,7 @@ enum LEDDriverErrors LEDDriver_set_single_LED(uint8_t led_element_number, uint16
 		driver_addr = PCA9685_I2C_BASE_ADDRESS | (driver_addr << 1);
 
 		data[0] = PCA9685_LED0 + (led_element_number*4); 	//4 registers per LED element
-		data[1] = 0; 										//on-time = 0
-		data[2] = 0;
-		data[3] = brightness & 0xFF; 						//off-time = brightness
-		data[4] = brightness >> 8;
+		pack_pwm_word(&data[1], LEDDriver_pwm_word(led_element_number, brightness));
 
 		while((err = HAL_I2C_Master_Transmit(&pwmleddriver_i2c, driver_addr, data, 5, LEDDRIVER_LONG_TIMEOUT)) != HAL_OK)
 		{
@@ -187,20 +212,9 @@ enum LEDDriverErrors LEDDriver_setRGBLED_RGB(uint8_t led_number, uint16_t c_red,
 		driverAddr = PCA9685_I2C_BASE_ADDRESS | (driverAddr << 1);
 
 		data[0] = PCA9685_LED0 + (led_number*12); //12 registers per LED (4 registers per LED element) = 12*16 registers per driver
-		data[1] = 0; 								//on-time = 0
-		data[2] = 0;
-		data[3] = c_red & 0xFF; 					//off-time = brightness
-		data[4] = c_red >> 8;
-
-		data[5] = 0; 								//on-time = 0 
-		data[6] = 0;
-		data[7] = c_green & 0xFF; 					//off-time = brightness
-		data[8] = c_green >> 8;
-
-		data[9] = 0; 								//on-time = 0
-		data[10] = 0;
-		data[11] = c_blue & 0xFF; 					//off-time = brightness
-		data[12] = c_blue >> 8;
+		pack_pwm_word(&data[1], LEDDriver_pwm_word(led_number*3, c_red));
+		pack_pwm_word(&data[5], LEDDriver_pwm_word(led_number*3 + 1, c_green));
+		pack_pwm_word(&data[9], LEDDriver_pwm_word(led_number*3 + 2, c_blue));
 
 		while((err = HAL_I2C_Master_Transmit(&pwmleddriver_i2c, driverAddr, data, 13, LEDDRIVER_LONG_TIMEOUT)) != HAL_OK)
 		{

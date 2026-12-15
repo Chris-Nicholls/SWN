@@ -60,6 +60,8 @@
 
 #define PCA9685_I2C_BASE_ADDRESS 0b10000000
 
+#define PCA9685_FULL_ON_OFF 0x1000 // bit 4 of LEDn_ON_H/LEDn_OFF_H: output fully on/off, counts ignored
+
 #define NUM_LEDS_PER_CHIP				16
 
 enum LEDDriverErrors {
@@ -80,6 +82,7 @@ uint32_t 				LEDDriver_init_dma(uint8_t numdrivers, uint8_t *led_image1, uint8_t
 uint32_t 				LEDDriver_init_direct(uint8_t numdrivers);
 enum LEDDriverErrors 	LEDDriver_setRGBLED_RGB(uint8_t led_number, uint16_t c_red, uint16_t c_green, uint16_t c_blue);
 enum LEDDriverErrors 	LEDDriver_set_single_LED(uint8_t led_element_number, uint16_t brightness);
+uint32_t 				LEDDriver_pwm_word(uint8_t led_element_number, uint16_t brightness);
 
 uint8_t 				get_red_led_element_id(uint8_t rgb_led_id);
 uint8_t 				get_chip_num(uint8_t rgb_led_id);

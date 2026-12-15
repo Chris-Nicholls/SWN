@@ -42,6 +42,10 @@ extern o_led_cont 		led_cont;
 extern o_lfos 			lfos;
 extern o_systemSettings	system_settings;
 
+volatile uint32_t ext_clk_edge_count    = 0;
+volatile uint32_t ext_clk_edge_cycles   = 0;
+volatile uint32_t ext_clk_period_cycles = 0;
+
 void read_ext_clk(void)
 {
 	static uint32_t prev_clock_cycles = 0;
@@ -70,7 +74,16 @@ void read_ext_clk(void)
 			clock_up = 1;
 
 			led_cont.waiting_for_clockin = 0;
-			
+
+			/* Only a running clock's interval is a tempo -- the first
+			 * edge after a stop measures the gap, not the beat, so the
+			 * last running interval is kept instead (unless there's
+			 * none yet at all). */
+			ext_clk_edge_cycles = cur_cycles;
+			if (prev_clock_cycles && (lfos.use_ext_clock || ext_clk_period_cycles == 0))
+				ext_clk_period_cycles = cur_cycles - prev_clock_cycles;
+			ext_clk_edge_count++;
+
 			// 1 tick = 1/8000 sec = 216,000,000 / 8,000 = 27,000 cycles
 			// Use float for high precision
 			test_period = (float)(cur_cycles - prev_clock_cycles) / 27000.0f;
@@ -109,11 +122,18 @@ void read_ext_clk(void)
  	{
  		clock_up = 0;
 
+		/* Forget a stale timestamp: DWT->CYCCNT wraps every ~19.9s at
+		 * 216MHz, so after a long stop the next edge's (cur - prev)
+		 * would be a garbage interval. Checked well before the wrap
+		 * (10s); the next edge is then just timestamped, same as the
+		 * first edge after power-up. */
+		if (prev_clock_cycles && (cur_cycles - prev_clock_cycles) > 2160000000u)
+			prev_clock_cycles = 0;
+
  		// CLOCK DETECTION TIMEOUT
 		uint32_t noclock_elapsed_ticks = (cur_cycles - prev_clock_cycles) / 27000;
 		if ( noclock_elapsed_ticks > (lfos.period[REF_CLK]*2))
 		{
-			// prev_clock_cycles = 0;
 			led_cont.waiting_for_clockin = 0;
 			lfos.use_ext_clock = 0;
 			led_cont.clockin_wait_progress = 0;

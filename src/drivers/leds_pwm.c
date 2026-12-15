@@ -106,9 +106,9 @@ void set_pwm_led(uint8_t led_id, const o_rgb_led *rgbled)
 	uint8_t chip_num = get_chip_num(led_id);
 	uint8_t buf = best_write_buf(chip_num);
 
-	pwmleds[buf][chip_num][red_led_element] = r<<16;
-	pwmleds[buf][chip_num][red_led_element+1] = g<<16;
-	pwmleds[buf][chip_num][red_led_element+2] = b<<16;
+	pwmleds[buf][chip_num][red_led_element] = LEDDriver_pwm_word(red_led_element, r);
+	pwmleds[buf][chip_num][red_led_element+1] = LEDDriver_pwm_word(red_led_element+1, g);
+	pwmleds[buf][chip_num][red_led_element+2] = LEDDriver_pwm_word(red_led_element+2, b);
 
 }
 
@@ -130,6 +130,6 @@ void set_single_pwm_led(uint8_t single_element_led_id, uint16_t brightness)
 	b = (float)brightness * system_settings.global_brightness;
 	b = _USAT12(b);
 
-	pwmleds[buf][chip_num][led_element] = b << 16;
+	pwmleds[buf][chip_num][led_element] = LEDDriver_pwm_word(led_element, b);
 
 }

@@ -73,7 +73,7 @@ const enum RangeSel initial_voltage_ranges[NUM_HIRES_ADCS] = {
 	RANGE_p10V,
 	RANGE_p10V,
 	RANGE_p10V,
-	RANGE_p10V
+	RANGE_pm5V		// Transpose: bipolar, for the drum station's beat offset (0V reads 2048)
 };
 
 const uint8_t initial_oversampling_amts[NUM_HIRES_ADCS] = {

@@ -74,10 +74,22 @@ defined in linker script */
     .section  .text.Reset_Handler
   .weak  Reset_Handler
   .type  Reset_Handler, %function
-Reset_Handler:  
+Reset_Handler:
   ldr   sp, =_estack      /* set stack pointer */
 
-/* Copy the data segment initializers from flash to SRAM */  
+/* The bootloader jumps here with its SysTick still running and VTOR still
+   pointing at its own vector table. A tick during the copy/zero loops below
+   would run the bootloader's handler on RAM we're overwriting (it can end up
+   spinning forever on the I2C peripheral HAL_DeInit just reset). Stop SysTick
+   and drop any pending tick; HAL_Init() restarts it from main(). */
+  ldr   r0, =0xE000E010   /* SysTick->CTRL */
+  movs  r1, #0
+  str   r1, [r0]
+  ldr   r0, =0xE000ED04   /* SCB->ICSR */
+  mov   r1, #0x02000000   /* PENDSTCLR */
+  str   r1, [r0]
+
+/* Copy the data segment initializers from flash to SRAM */
   movs  r1, #0
   b  LoopCopyDataInit
 

@@ -29,4 +29,19 @@
 
 #pragma once
 
+#include <stdint.h>
+
 void read_ext_clk(void);
+
+/* Raw external-clock edge feed for the drum engine, written by
+ * read_ext_clk() (PWM_OUTS_TIM) and consumed by update_drum_triggers()
+ * (OSC_TIM, lower priority). Every rising edge bumps ext_clk_edge_count,
+ * including the very first one after power-up or after a stopped clock --
+ * the drum engine counts pulses rather than predicting them from a
+ * tempo estimate. ext_clk_edge_cycles is the DWT->CYCCNT timestamp of
+ * the latest edge; ext_clk_period_cycles is the most recent valid
+ * edge-to-edge interval (0 until one has been measured), used only to
+ * place sub-pulse steps for multiplied channel rates. */
+extern volatile uint32_t ext_clk_edge_count;
+extern volatile uint32_t ext_clk_edge_cycles;
+extern volatile uint32_t ext_clk_period_cycles;
