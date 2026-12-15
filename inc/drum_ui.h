@@ -39,6 +39,9 @@
  * euclidean step clock: the slider sets how many play, LFO SPEED how
  * often they re-roll -- see the tm_* fields). LFO speed push+turn then
  * multiplies/divides that per channel.
+ * The Transpose CV jack is a beat offset for the whole kit: +/-5V shifts
+ * which step the clock plays, forward or backward across one bar, in
+ * whole-step jumps (see read_beat_offset() in drum_ui.c).
  * The ENV OUT jacks double as gate outputs: driven high for
  * DRUM_GATE_TICKS PWM ticks whenever that channel fires (see
  * update_envout_pwm() in envout_pwm.c), in lockstep with the existing

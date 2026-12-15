@@ -2294,6 +2294,51 @@ static void update_grids_xy_cv(void)
 	grids_y_eff = grids_axis_with_cv(grids_y, WTSEL_CV);
 }
 
+/* ── Beat offset ─────────────────────────────────────────────────────────
+ *
+ * The Transpose CV jack shifts where in the loop the whole kit plays
+ * from, for breakbeat-style chops: the clock still decides *when* steps
+ * are evaluated, the offset only changes *which* step that is. The jack
+ * is +/-5V (see initial_voltage_ranges[] in adc_interface.c): positive
+ * moves forward round the bar, negative backward, in slots of one
+ * euclidean step (~0.31V), so a chop always lands on the step grid.
+ * Slots are centred on their voltage, so noise around 0V stays at no
+ * offset, same as unpatched. The clock position itself never moves, so
+ * going back to 0V drops straight back into the original place in the
+ * bar, and resets, cued mutes, automation and beat repeat are all
+ * unaffected. */
+#define DRUM_OFFSET_SLOTS		(DRUM_BAR_TICKS / DRUM_PULSES_PER_STEP)
+#define DRUM_OFFSET_ZERO		2048.0f	/* 0V */
+#define DRUM_OFFSET_SLOT_WIDTH	(2048.0f / (float)DRUM_OFFSET_SLOTS)
+#define DRUM_OFFSET_HYST		12.0f	/* ~30mV past a slot's edge before leaving it */
+
+/* Latest offset, in clock pulses (0..DRUM_BAR_TICKS-1; a backward offset
+ * wraps to the equivalent forward one). Read off the raw CV rather than
+ * lpf_val so that a sample & hold clocked together with the module has
+ * the clock edge's grace period (DRUM_CLOCK_GRACE_CYCLES) to settle with
+ * as little lag as possible; the hysteresis deals with noise. */
+static uint32_t read_beat_offset(void)
+{
+	static int8_t slot = 0;
+
+	if (analog_jack_plugged(TRANSPOSE_CV) != PRESSED) {
+		slot = 0;
+		return 0;
+	}
+
+	float v = (analog[TRANSPOSE_CV].raw_val - DRUM_OFFSET_ZERO) / DRUM_OFFSET_SLOT_WIDTH;
+	float margin = 0.5f + DRUM_OFFSET_HYST / DRUM_OFFSET_SLOT_WIDTH;
+
+	if (v > (float)slot + margin || v < (float)slot - margin) {
+		int32_t nearest = (int32_t)(v + (v >= 0.0f ? 0.5f : -0.5f));
+		/* A full bar either way would be no offset at all, so the ends
+		 * of the range stop one step short of it. */
+		slot = (int8_t)_CLAMP_I32(nearest, -(DRUM_OFFSET_SLOTS - 1), DRUM_OFFSET_SLOTS - 1);
+	}
+
+	return (uint32_t)((slot + DRUM_OFFSET_SLOTS) % DRUM_OFFSET_SLOTS) * DRUM_PULSES_PER_STEP;
+}
+
 uint8_t drum_ui_reset_led(void)
 {
 	return last_reset_ms && ((HAL_GetTick() / TICKS_PER_MS) - last_reset_ms) < DRUM_RESET_LED_MS;
@@ -2330,6 +2375,11 @@ void update_drum_triggers(void)
 	publish_clock();
 	update_grids_xy_cv();
 
+	/* Read once per tick so every channel jumps to the same place. Each
+	 * pattern scales it by its own clock rate, as it does the pulse
+	 * count, so channels at different rates stay lined up. */
+	uint32_t beat_offset = read_beat_offset();
+
 	g_bar_tick = (uint16_t)(g_pulse % DRUM_BAR_TICKS);
 	g_clk_frac = frac;
 
@@ -2362,6 +2412,7 @@ void update_drum_triggers(void)
 	 * 32-pulse bar. (The original at 4ppqn moves two steps per pulse and
 	 * skips the odd ones -- deliberately not done here.) */
 	uint8_t grids_advanced = 0;
+	uint8_t grids_new_lap = 0;
 	if (drum_pattern_engine == PATTERN_ENGINE_GRIDS && g_have_pulse) {
 		uint32_t mul, div;
 		rate_ratio(grids_clock_rate, &mul, &div);
@@ -2371,7 +2422,14 @@ void update_drum_triggers(void)
 		if (realign) {
 			grids_fired = target;
 		} else if (take_due_step(&grids_fired, target, mul, div)) {
-			grids_set_step(&grids_state, (uint8_t)(grids_fired % GRIDS_NUM_STEPS));
+			/* Laps (new perturbation, ghost drift) are counted on the
+			 * clock's own position, so they come round once per loop
+			 * however the beat offset jumps about; the step played is
+			 * the offset one. */
+			uint8_t clock_step = (uint8_t)(grids_fired % GRIDS_NUM_STEPS);
+			grids_set_step(&grids_state, clock_step);
+			grids_new_lap = (clock_step == 0);
+			grids_state.step = (uint8_t)((clock_step + beat_offset * mul / div) % GRIDS_NUM_STEPS);
 			grids_advanced = 1;
 		}
 	}
@@ -2414,9 +2472,9 @@ void update_drum_triggers(void)
 				float density_frac = channel_density_frac(d, grids_part);
 
 				/* New lap: drift which steps are ghost hits before
-				 * evaluating step 0 below, so this lap's ghost layer
-				 * (and step 0 itself) is settled up front. */
-				if (grids_state.step == 0)
+				 * evaluating its first step below, so this lap's ghost
+				 * layer is settled up front. */
+				if (grids_new_lap)
 					mutate_ghost_rand(d, GRIDS_NUM_STEPS);
 
 				/* pattern_chaos itself scaled by density_frac too, same
@@ -2483,16 +2541,20 @@ void update_drum_triggers(void)
 				chan_fired[c] = target;
 			} else if (n > 0 && take_due_step(&chan_fired[c], target, mul, div)
 			           && (chan_fired[c] % DRUM_PULSES_PER_STEP) == 0) {
-				int step = (int)((chan_fired[c] / DRUM_PULSES_PER_STEP) % n);
+				uint32_t clock_step = (uint32_t)((chan_fired[c] / DRUM_PULSES_PER_STEP) % n);
+				uint32_t offset_steps = beat_offset * mul / div / DRUM_PULSES_PER_STEP;
+				int step = (int)((clock_step + offset_steps) % n);
 				d->euclid.current_step = step;
 
 				/* This channel's own pattern is restarting -- drift
 				 * which steps are ghost hits for the lap about to
-				 * begin, same as Grids does on its own lap wrap. */
-				if (step == 0) {
+				 * begin, same as Grids does on its own lap wrap (and
+				 * likewise counted on the clock's position). The
+				 * downbeat accent belongs to the step itself, so it
+				 * moves with the beat offset. */
+				if (clock_step == 0)
 					mutate_ghost_rand(d, (uint8_t)n);
-					downbeat = 1;
-				}
+				downbeat = (step == 0);
 
 				if (drum_pattern_engine == PATTERN_ENGINE_TURING) {
 					/* Plays if its effective value (see drum_tm_effective())
