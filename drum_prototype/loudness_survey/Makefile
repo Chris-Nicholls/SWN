@@ -41,7 +41,7 @@ VOICES_C = drum_voice_mpump_kick drum_voice_mpump_snare \
            drum_voice_roller_closed_hat drum_voice_roller_open_hat \
            drum_voice_roller_ride drum_voice_roller_crash \
            drum_voice_roller_perc drum_voice_roller_rimshot \
-           drum_voice_phisem_shaker drum_voice_fm_ring \
+           drum_voice_phisem_shaker drum_voice_fm_ring drum_voice_ride drum_voice_hat \
            drum_voice_capture_crash drum_voice_capture_crash_shiny \
            drum_voice_capture_kick_beef drum_voice_capture_kick_live \
            drum_voice_capture_snare_real drum_voice_capture_snare_roomy

@@ -59,11 +59,6 @@
 #include "euclid_pattern.h"
 #include "pattern_grids.h"
 
-/* Largest per-voice state across all ported algorithms.  Sized with
- * headroom so adding a family doesn't force a re-layout of o_drum_chan;
- * init_drum_ui() asserts at runtime by refusing to bind any voice whose
- * state_size exceeds this. */
-#define DRUM_VOICE_STATE_BYTES	768
 
 /* Clock pulses (4ppqn) per bar, shared by every channel regardless of
  * its own step count -- see the file header comment. */
@@ -255,7 +250,9 @@ typedef struct o_drum_chan {
 	 * inheriting 50% chaos. */
 	float				tm_freedom;
 
-	uint8_t				state[DRUM_VOICE_STATE_BYTES] __attribute__((aligned(8)));
+	/* The current voice's opaque state: this channel's own fixed buffer,
+	 * drum_chan_state_bytes() long. Set once by init_drum_ui(). */
+	void				*state;
 } o_drum_chan;
 
 /* Every per-channel value a manual control can reach -- the full set
@@ -408,6 +405,15 @@ extern volatile uint8_t drum_gate_ticks[NUM_CHANNELS];
 
 void init_drum_ui(void);
 
+/* Size of channel c's voice state buffer: the largest state_size it can hold. */
+size_t drum_chan_state_bytes(uint8_t c);
+
+/* Gives channel c a voice with fresh state and the channel's current
+ * filter/decay/other. Safe against the audio ISR, which hears a silent
+ * channel until the new state is ready. NULL silences the channel, and so
+ * does a voice too big for its buffer. Main loop only. */
+void drum_ui_bind_voice(uint8_t c, const DrumVoiceOps *ops);
+
 /* Main-loop poll: sliders, channel buttons, parameter/pattern encoders. */
 void read_drum_ui(void);
 
@@ -476,6 +482,9 @@ void drum_clock_snapshot(DrumClockSnapshot *out);
  * arms triggers (or takes them from a plugged CV jack instead). */
 void update_drum_triggers(void);
 
+/* Audio ISR, once per block before the per-channel renders: applies
+ * pending chokes and triggers on every channel. */
+void drum_render_begin_block(void);
 /* Audio ISR: renders `n` samples of `chan` into `out` (already filtered
  * and enveloped, unscaled by level). */
 void drum_render_channel(uint8_t chan, float *out, int n);

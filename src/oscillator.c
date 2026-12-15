@@ -81,6 +81,8 @@ void process_audio_block_codec(int32_t * __restrict__ src, int32_t * __restrict_
 
 	(void)src;
 
+	drum_render_begin_block();
+
 	for (chan = 0; chan < NUM_CHANNELS; chan++)
 	{
 		/* accent_gain folds Grids' accent flag into the same smoothed
@@ -97,7 +99,11 @@ void process_audio_block_codec(int32_t * __restrict__ src, int32_t * __restrict_
 		 * and baked into the registry so every voice in the kit, not just
 		 * whichever one is on this channel today, reads at a consistent
 		 * loudness regardless of how bass- or treble-heavy its spectrum is. */
-		float level = drum_chan[chan].level * drum_chan[chan].accent_gain
+		/* A voice with set_velocity took accent_gain at the trigger and
+		 * applies it to that hit alone, so it isn't applied again here. */
+		uint8_t owns_velocity = (drum_chan[chan].ops && drum_chan[chan].ops->set_velocity);
+		float level = drum_chan[chan].level
+		            * (owns_velocity ? 1.0f : drum_chan[chan].accent_gain)
 		            * (drum_chan[chan].muted ? 0.0f : 1.0f)
 		            * drum_voice_mix_trim(drum_chan[chan].ops);
 		level_inc = (level - prev_level[chan]) / MONO_BUFSZ;

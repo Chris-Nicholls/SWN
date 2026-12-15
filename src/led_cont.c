@@ -1183,8 +1183,9 @@ void display_drum_voice(void)
 		ledc_AQUA,		/* DRUM_ENGINE_PLAITS */
 		ledc_GOLD,		/* DRUM_ENGINE_PHISEM */
 		ledc_WHITE,		/* DRUM_ENGINE_CAPTURE */
-		ledc_FUSHIA,	/* DRUM_ENGINE_MODAL */
-		ledc_PURPLE,	/* DRUM_ENGINE_FM */
+		ledc_FUSHIA,	/* DRUM_ENGINE_FM */
+		ledc_RED,		/* DRUM_ENGINE_RIDE */
+		ledc_BLUE,		/* DRUM_ENGINE_HAT */
 	};
 	DrumVoiceEngine engine = drum_voice_engine_of(drum_chan[drum_selected_chan].ops);
 	enum ledColors color = kEngineColor[engine];

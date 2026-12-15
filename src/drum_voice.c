@@ -8,6 +8,16 @@
 
 #include "drum_voice.h"
 
+/* The "Ride audition" page's opening knob positions, which is where the
+ * voicing was judged: tone, decay, strike zone (just on the bell side of
+ * the bow). */
+static const DrumVoiceDefaults kRideDefaults = { .filter = 0.53f, .decay = 0.53f, .other = 0.45f };
+
+/* Both halves of the shared hat (see drum_voice_hat.c): tone, ring time,
+ * then closing time for the closed one and how far it opens for the open. */
+static const DrumVoiceDefaults kHatClosedDefaults = { .filter = 0.55f, .decay = 0.50f, .other = 0.35f };
+static const DrumVoiceDefaults kHatOpenDefaults   = { .filter = 0.50f, .decay = 0.45f, .other = 0.70f };
+
 /* When DRUM_VOICE_DISABLE_MPUMP_CHIP_ROLLER is defined (Makefile's
  * INCLUDE_MPUMP_CHIP_ROLLER_DRUMS=0), this drops the mpump/chip/roller
  * rows below entirely rather than nulling their `ops` in place, which
@@ -66,6 +76,15 @@ const DrumVoiceEntry kDrumVoiceRegistry[] = {
 	{ &drum_voice_capture_snare_real,  "capture snare real",  DRUM_CAT_SNARE,    DRUM_ENGINE_CAPTURE, 0.710f },
 	{ &drum_voice_capture_snare_roomy, "capture snare roomy", DRUM_CAT_SNARE,    DRUM_ENGINE_CAPTURE, 0.777f },
 	{ &drum_voice_fm_ring,             "fm ring",             DRUM_CAT_OTHER,    DRUM_ENGINE_FM,      0.538f },
+	/* Trim set from a running pattern, level with fm ring and the shaker
+	 * (the other default "Other" voices). The survey's single-hit average
+	 * reads this one ~10dB too quiet because of its long, low ring. */
+	{ &drum_voice_ride,                "ride",                DRUM_CAT_OTHER,    DRUM_ENGINE_RIDE,    3.500f, &kRideDefaults },
+	/* Keep these two trims equal: a ringing open sound moves from one
+	 * channel to the other as it closes, so a difference would be heard as
+	 * a jump. Balance them inside the voice (kHatEnd) instead. */
+	{ &drum_voice_hat_closed,          "morph chat",          DRUM_CAT_CLOSED_HAT, DRUM_ENGINE_HAT,   1.200f, &kHatClosedDefaults },
+	{ &drum_voice_hat_open,            "morph ohat",          DRUM_CAT_OPEN_HAT,   DRUM_ENGINE_HAT,   1.200f, &kHatOpenDefaults },
 };
 
 const uint8_t kNumDrumVoices = sizeof(kDrumVoiceRegistry) / sizeof(kDrumVoiceRegistry[0]);
@@ -94,6 +113,12 @@ DrumVoiceEngine drum_voice_engine_of(const DrumVoiceOps *ops)
 {
 	int8_t idx = drum_voice_registry_index(ops);
 	return (idx >= 0) ? kDrumVoiceRegistry[idx].engine : DRUM_ENGINE_MPUMP;
+}
+
+const DrumVoiceDefaults *drum_voice_defaults_of(const DrumVoiceOps *ops)
+{
+	int8_t idx = drum_voice_registry_index(ops);
+	return (idx >= 0) ? kDrumVoiceRegistry[idx].defaults : NULL;
 }
 
 float drum_voice_mix_trim(const DrumVoiceOps *ops)

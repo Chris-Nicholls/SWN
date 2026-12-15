@@ -399,21 +399,21 @@ static uint8_t voice_engine_hidden(DrumVoiceEngine engine)
 	    || engine == DRUM_ENGINE_ROLLER;
 }
 
-static uint8_t voice_is_selectable(const DrumVoiceEntry *e, DrumVoiceCategory cat)
+static uint8_t voice_is_selectable(const DrumVoiceEntry *e, uint8_t chan)
 {
 	return e->ops
-	    && e->category == cat
-	    && e->ops->state_size <= DRUM_VOICE_STATE_BYTES
+	    && e->category == kChannelCategory[chan]
+	    && e->ops->state_size <= drum_chan_state_bytes(chan)
 	    && !voice_engine_hidden(e->engine);
 }
 
-static const DrumVoiceOps *cycle_voice_in_category(DrumVoiceCategory cat, const DrumVoiceOps *current, int step)
+static const DrumVoiceOps *cycle_voice_in_category(uint8_t chan, const DrumVoiceOps *current, int step)
 {
 	int count = 0;
 	int cur_pos = -1;
 
 	for (uint8_t i = 0; i < kNumDrumVoices; i++) {
-		if (!voice_is_selectable(&kDrumVoiceRegistry[i], cat))
+		if (!voice_is_selectable(&kDrumVoiceRegistry[i], chan))
 			continue;
 		if (kDrumVoiceRegistry[i].ops == current)
 			cur_pos = count;
@@ -428,7 +428,7 @@ static const DrumVoiceOps *cycle_voice_in_category(DrumVoiceCategory cat, const 
 
 	int seen = 0;
 	for (uint8_t i = 0; i < kNumDrumVoices; i++) {
-		if (!voice_is_selectable(&kDrumVoiceRegistry[i], cat))
+		if (!voice_is_selectable(&kDrumVoiceRegistry[i], chan))
 			continue;
 		if (seen == target_pos)
 			return kDrumVoiceRegistry[i].ops;
@@ -437,13 +437,55 @@ static const DrumVoiceOps *cycle_voice_in_category(DrumVoiceCategory cat, const 
 	return NULL; /* unreachable: target_pos < count, which is how many matches exist */
 }
 
-static void push_params(uint8_t chan)
+static void push_params(uint8_t chan, const DrumVoiceOps *ops)
 {
 	o_drum_chan *d = &drum_chan[chan];
-	if (!d->ops) return;
-	d->ops->set_filter(d->state, d->filter);
-	d->ops->set_decay (d->state, d->decay);
-	d->ops->set_other (d->state, d->other);
+	if (!ops) return;
+	ops->set_filter(d->state, d->filter);
+	ops->set_decay (d->state, d->decay);
+	ops->set_other (d->state, d->other);
+}
+
+/* Voice state buffers, in DTCM like the rest of .bss. */
+#define NUM_LARGE_STATE_CHANNELS	2	/* the last two: E and F */
+#define FIRST_LARGE_STATE_CHANNEL	(NUM_CHANNELS - NUM_LARGE_STATE_CHANNELS)
+
+static uint8_t small_state[FIRST_LARGE_STATE_CHANNEL][DRUM_VOICE_STATE_BYTES]       __attribute__((aligned(8)));
+static uint8_t large_state[NUM_LARGE_STATE_CHANNELS][DRUM_VOICE_STATE_BYTES_LARGE]  __attribute__((aligned(8)));
+
+size_t drum_chan_state_bytes(uint8_t c)
+{
+	return (c >= FIRST_LARGE_STATE_CHANNEL) ? DRUM_VOICE_STATE_BYTES_LARGE : DRUM_VOICE_STATE_BYTES;
+}
+
+/* What a channel's knobs were at before picking a voice with its own
+ * defaults overwrote them -- see read_voice_select_button(). */
+static struct {
+	float	filter, decay, other;
+	uint8_t	valid;
+} knobs_before_defaults[NUM_CHANNELS];
+
+void drum_ui_bind_voice(uint8_t c, const DrumVoiceOps *ops)
+{
+	o_drum_chan *d = &drum_chan[c];
+
+	if (ops && ops->state_size > drum_chan_state_bytes(c))
+		ops = NULL;
+
+	knobs_before_defaults[c].valid = 0;
+
+	/* The buffer still holds the old voice's bytes, so the audio ISR must
+	 * never see the new ops before init() has run: the ride would take
+	 * delay-line write positions from them. The barriers keep the compiler
+	 * from moving the two ops stores past the work between them. */
+	d->ops = NULL;
+	__asm volatile ("" ::: "memory");
+	if (ops) {
+		ops->init(d->state);
+		push_params(c, ops);
+	}
+	__asm volatile ("" ::: "memory");
+	d->ops = ops;
 }
 
 void init_drum_ui(void)
@@ -454,6 +496,7 @@ void init_drum_ui(void)
 		o_drum_chan *d = &drum_chan[c];
 
 		memset(d, 0, sizeof(*d));
+		d->state = (c >= FIRST_LARGE_STATE_CHANNEL) ? large_state[c - FIRST_LARGE_STATE_CHANNEL] : small_state[c];
 		euclid_init(&d->euclid);
 
 		/* Default n/rotation so the module makes a beat as soon as a
@@ -499,13 +542,7 @@ void init_drum_ui(void)
 		d->clock_divmult_id = LFO_UNITY_DIVMULT_ID;
 		d->clock_rate       = calc_divmult_amount(d->clock_divmult_id);
 
-		/* Refuse to bind a voice whose state doesn't fit rather than
-		 * silently corrupting the neighbouring channel's state. */
-		if (kMvpKit[c] && kMvpKit[c]->state_size <= DRUM_VOICE_STATE_BYTES) {
-			d->ops = kMvpKit[c];
-			d->ops->init(d->state);
-			push_params(c);
-		}
+		drum_ui_bind_voice(c, kMvpKit[c]);
 
 		drum_trig_flash[c] = 0;
 	}
@@ -1308,13 +1345,35 @@ static void read_voice_select_button(void)
 
 	if (now && !prev_pressed) {
 		o_drum_chan *d = &drum_chan[drum_selected_chan];
-		DrumVoiceCategory cat = kChannelCategory[drum_selected_chan];
-		const DrumVoiceOps *new_ops = cycle_voice_in_category(cat, d->ops, 1);
+		uint8_t c = drum_selected_chan;
+		const DrumVoiceOps *new_ops = cycle_voice_in_category(c, d->ops, 1);
 
-		if (new_ops && new_ops->state_size <= DRUM_VOICE_STATE_BYTES) {
-			d->ops = new_ops;
-			d->ops->init(d->state);
-			push_params(drum_selected_chan);
+		if (new_ops && new_ops != d->ops) {
+			/* A voice with its own defaults starts from them. Moving on
+			 * from it puts back what the knobs were at before, so cycling
+			 * past it doesn't disturb the other voices' settings. */
+			if (knobs_before_defaults[c].valid) {
+				d->filter = knobs_before_defaults[c].filter;
+				d->decay  = knobs_before_defaults[c].decay;
+				d->other  = knobs_before_defaults[c].other;
+			}
+
+			const DrumVoiceDefaults *def = drum_voice_defaults_of(new_ops);
+			float filter = d->filter, decay = d->decay, other = d->other;
+			if (def) {
+				d->filter = def->filter;
+				d->decay  = def->decay;
+				d->other  = def->other;
+			}
+
+			drum_ui_bind_voice(c, new_ops);
+
+			if (def) {
+				knobs_before_defaults[c].filter = filter;
+				knobs_before_defaults[c].decay  = decay;
+				knobs_before_defaults[c].other  = other;
+				knobs_before_defaults[c].valid  = 1;
+			}
 		}
 		start_ongoing_display_drum_voice();
 	}
@@ -1817,8 +1876,8 @@ static void fire(uint8_t chan)
 		drum_gate_ticks[chan] = DRUM_GATE_TICKS;
 
 	/* Hi-hat choke group: the closed-hat channel firing always cuts the
-	 * open-hat channel dead, same as a real cymbal being one physical
-	 * object. Channel roles are fixed by category (see kMvpKit), so
+	 * open-hat channel dead (or closes it, if its voice has a close()),
+	 * same as a real cymbal being one physical object. Channel roles are fixed by category (see kMvpKit), so
 	 * this is just the two category indices, not a special case per
 	 * voice. */
 	if (chan == DRUM_CAT_CLOSED_HAT)
@@ -2693,12 +2752,13 @@ static void apply_random_offsets(uint8_t c)
 	}
 }
 
-/* Choke/trigger handling shared by the mono and stereo render entry
- * points -- it must run exactly once per channel per block whichever one
- * the mix stage picks, so it lives here rather than being duplicated. */
+/* Choke/trigger handling for one channel, once per block. */
 static void drum_channel_preroll(uint8_t chan)
 {
 	o_drum_chan *d = &drum_chan[chan];
+
+	if (!d->ops)
+		return;
 
 	if (d->choke_pending) {
 		d->choke_pending = 0;
@@ -2706,15 +2766,34 @@ static void drum_channel_preroll(uint8_t chan)
 		 * matches a real hi-hat choke group, where re-striking closed
 		 * always cuts an open hit even if it "just" started. */
 		d->trigger_pending = 0;
-		d->ops->init(d->state);
-		push_params(chan);
+		if (d->ops->close) {
+			d->ops->close(d->state);
+		} else {
+			d->ops->init(d->state);
+			push_params(chan, d->ops);
+		}
 	}
+
+	/* A muted open-hat channel must not open a hat the closed channel is
+	 * still playing (see drum_voice_hat.c). */
+	if (d->trigger_pending && d->muted && d->ops->close)
+		d->trigger_pending = 0;
 
 	if (d->trigger_pending) {
 		d->trigger_pending = 0;
 		apply_random_offsets(chan);
+		if (d->ops->set_velocity)
+			d->ops->set_velocity(d->state, d->accent_gain);
 		d->ops->trigger(d->state, d->pitch);
 	}
+}
+
+/* Every channel's hits land before any channel renders: the two hat
+ * channels can share one body, which the first of them renders for both. */
+void drum_render_begin_block(void)
+{
+	for (uint8_t c = 0; c < NUM_CHANNELS; c++)
+		drum_channel_preroll(c);
 }
 
 void drum_render_channel(uint8_t chan, float *out, int n)
@@ -2725,7 +2804,6 @@ void drum_render_channel(uint8_t chan, float *out, int n)
 		memset(out, 0, (size_t)n * sizeof(float));
 		return;
 	}
-	drum_channel_preroll(chan);
 	d->ops->render(d->state, out, n);
 }
 
@@ -2741,6 +2819,5 @@ void drum_render_channel_stereo(uint8_t chan, float *outL, float *outR, int n)
 		memset(outR, 0, (size_t)n * sizeof(float));
 		return;
 	}
-	drum_channel_preroll(chan);
 	d->ops->render_stereo(d->state, outL, outR, n);
 }

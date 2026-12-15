@@ -18,6 +18,14 @@
  * all its exp()/sin() time constants from it directly. */
 #define DRUM_VOICE_SAMPLE_RATE 48000.0f
 
+/* Per-channel voice state budgets. Most channels get the small one; the
+ * two "Other" channels (E, F) get the large one, which is what lets them
+ * hold the ride's delay lines -- giving it to all six would nearly fill
+ * DTCM. drum_ui_bind_voice() refuses any voice bigger than its channel's
+ * budget (see drum_chan_state_bytes()). */
+#define DRUM_VOICE_STATE_BYTES			768
+#define DRUM_VOICE_STATE_BYTES_LARGE	10752
+
 typedef struct DrumVoiceOps {
 	void (*init)(void *state);                           /* sets sane defaults on freshly allocated (state_size)-byte storage; call once before any other op */
 	void (*trigger)(void *state, float pitch);          /* pitch: semitone offset from the voice's nominal tuning */
@@ -35,6 +43,18 @@ typedef struct DrumVoiceOps {
 	 * without synthesising twice; the FM ring pans its six operators,
 	 * costing six multiply-adds and staying exactly mono-safe. */
 	void (*render_stereo)(void *state, float *outL, float *outR, int n);
+	/* Optional, and after render_stereo for the same reason it is last.
+	 * Called just before trigger() with the new hit's gain (the channel's
+	 * accent_gain: ghost ~0.12, unaccented 0.6, accent 1.0). A voice that
+	 * fills this in owns its dynamics, and the mix stage stops scaling its
+	 * output by accent_gain -- for a voice that rings on through later
+	 * hits, that scaling would make a ghost note duck the previous hit's
+	 * tail. */
+	void (*set_velocity)(void *state, float vel);
+	/* Optional, for open-hat voices; last, as above. Called when the
+	 * closed-hat channel fires, in place of the usual choke (a hard
+	 * init()): the voice closes itself from wherever it is. */
+	void (*close)(void *state);
 } DrumVoiceOps;
 
 /* mpump/chip/roller families are compiled out when
@@ -101,6 +121,16 @@ extern const DrumVoiceOps drum_voice_phisem_shaker;
  * fits the per-voice state budget. Stereo via per-operator panning. */
 extern const DrumVoiceOps drum_voice_fm_ring;
 
+/* Noise burst into a feedback delay network, matched to recordings of a
+ * real ride. Needs a DRUM_VOICE_STATE_BYTES_LARGE channel. */
+extern const DrumVoiceOps drum_voice_ride;
+
+/* One hi-hat body played from both hat channels: closed hits morph the
+ * ringing open sound into the closed one instead of cutting it. Each
+ * belongs on its own channel only -- they share a single static body. */
+extern const DrumVoiceOps drum_voice_hat_closed;
+extern const DrumVoiceOps drum_voice_hat_open;
+
 /* Captured-wavetable family: built from real acoustic recordings sliced
  * into 512-sample tables (see drum_capture_dsp.h and
  * drum_prototype/render_wavetable_drums.py), unlike every other family
@@ -144,6 +174,8 @@ typedef enum DrumVoiceEngine {
 	DRUM_ENGINE_PHISEM,
 	DRUM_ENGINE_CAPTURE,
 	DRUM_ENGINE_FM,
+	DRUM_ENGINE_RIDE,
+	DRUM_ENGINE_HAT,
 	NUM_DRUM_ENGINES,
 } DrumVoiceEngine;
 
@@ -168,12 +200,20 @@ typedef enum DrumVoiceEngine {
  * value, and "capture crash" and "fm ring" an extra x0.5 (by ear --
  * they read too quiet/loud in the kit), so reapply those when
  * repasting. */
+/* Knob positions a voice was voiced at, for voices where they matter.
+ * Loaded into the channel when the voice is picked with the LFOMODE button
+ * (see read_voice_select_button() in drum_ui.c), never on a preset load. */
+typedef struct DrumVoiceDefaults {
+	float filter, decay, other;
+} DrumVoiceDefaults;
+
 typedef struct DrumVoiceEntry {
 	const DrumVoiceOps *ops;
 	const char *name;
 	DrumVoiceCategory category;
 	DrumVoiceEngine engine;
 	float mix_trim;
+	const DrumVoiceDefaults *defaults;	/* NULL: picking the voice leaves the knobs alone */
 } DrumVoiceEntry;
 
 extern const DrumVoiceEntry kDrumVoiceRegistry[];
@@ -185,6 +225,9 @@ extern const uint8_t kNumDrumVoices;
  * and ohat) resolve to whichever row's ops pointer is listed first;
  * both rows carry the same trim so it doesn't matter which. */
 float drum_voice_mix_trim(const DrumVoiceOps *ops);
+
+/* NULL if the voice has none (or ops is NULL/not found). */
+const DrumVoiceDefaults *drum_voice_defaults_of(const DrumVoiceOps *ops);
 
 /* -1 if ops is NULL or not found in the registry (shouldn't happen for
  * any ops actually in use, but callers serializing a preset should

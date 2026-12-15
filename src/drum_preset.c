@@ -294,19 +294,6 @@ static void kit_to_live_state(const DrumKitPreset *kit)
 		o_drum_chan *d = &drum_chan[c];
 		const DrumChanPreset *p = &kit->chan[c];
 
-		d->ops = (p->voice_index == 0xFF) ? NULL : drum_voice_registry_lookup(p->voice_index);
-		/* Same guard init_drum_ui()/the LFOSHAPE voice-cycle path both
-		 * have and this was missing: refuse to bind a voice whose state
-		 * doesn't fit DRUM_VOICE_STATE_BYTES rather than letting
-		 * ops->init() below write past the end of d->state and corrupt
-		 * whatever's next in drum_chan[] (the following channel's own
-		 * `ops` pointer, first). None of today's registry entries
-		 * actually exceed the budget, but a corrupt/stale flash record
-		 * has no other bounds check on voice_index's *size*, only its
-		 * range (drum_voice_registry_lookup() already clamps that). */
-		if (d->ops && d->ops->state_size > DRUM_VOICE_STATE_BYTES)
-			d->ops = NULL;
-
 		/* n/k/rotation/pattern are read from OSC_TIM -- hold it off
 		 * while rewriting them as a group, same idiom as drum_ui.c's
 		 * own pattern-encoder handling. */
@@ -346,12 +333,10 @@ static void kit_to_live_state(const DrumKitPreset *kit)
 		d->tm_freedom    = f_from_q8(kit->tm_freedom_q8[c]);
 		__enable_irq();
 
-		if (d->ops) {
-			d->ops->init(d->state);
-			d->ops->set_filter(d->state, d->filter);
-			d->ops->set_decay(d->state, d->decay);
-			d->ops->set_other(d->state, d->other);
-		}
+		/* Last, so the voice starts from the params just loaded. A voice
+		 * this channel has no room for (a corrupt or stale record) comes
+		 * back silent rather than overrunning its buffer. */
+		drum_ui_bind_voice(c, (p->voice_index == 0xFF) ? NULL : drum_voice_registry_lookup(p->voice_index));
 	}
 
 	drum_pattern_engine = (kit->pattern_engine == PATTERN_ENGINE_GRIDS)  ? PATTERN_ENGINE_GRIDS

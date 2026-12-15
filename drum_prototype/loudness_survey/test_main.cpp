@@ -67,18 +67,20 @@ struct Scenario {
 /* One fixed, neutral setting for every voice -- this survey is about
  * comparing voices to each other, not sweeping each one's own knobs
  * (the per-family harnesses already do that). Matches roughly what
- * each family's own "_default" scenario uses. */
+ * each family's own "_default" scenario uses. A voice with its own
+ * registry defaults is measured there instead, since that is where it
+ * starts on the module. */
 const Scenario kNeutral = { 0.0f, 1.0f, 0.5f, 0.3f };
 
-void render_voice(const DrumVoiceOps &ops, float duration_s, std::vector<float> &out)
+void render_voice(const DrumVoiceOps &ops, const DrumVoiceDefaults *def, float duration_s, std::vector<float> &out)
 {
 	std::vector<unsigned char> state(ops.state_size);
 	void *st = state.data();
 
 	ops.init(st);
-	ops.set_filter(st, kNeutral.filter01);
-	ops.set_decay(st, kNeutral.decay01);
-	ops.set_other(st, kNeutral.other01);
+	ops.set_filter(st, def ? def->filter : kNeutral.filter01);
+	ops.set_decay(st, def ? def->decay : kNeutral.decay01);
+	ops.set_other(st, def ? def->other : kNeutral.other01);
 	ops.trigger(st, kNeutral.pitch);
 
 	int n_total = (int)(duration_s * kSR);
@@ -152,7 +154,7 @@ int main(int argc, char **argv)
 
 	static const char *kCatNames[] = { "kick", "snare", "chat", "ohat", "other" };
 	static const char *kEngNames[] = { "mpump", "deluge", "chip", "roller",
-	                                    "plaits", "phisem", "capture", "fm" };
+	                                    "plaits", "phisem", "capture", "fm", "ride", "hat" };
 
 	printf("%-24s %-6s %-8s  %7s  %9s  %9s  %8s  %13s\n",
 	       "voice", "cat", "engine", "peak", "rms_dbfs", "k_lufs", "mix_trim", "trimmed_k_lufs");
@@ -166,7 +168,7 @@ int main(int argc, char **argv)
 		/* Long enough for the slowest ringing cymbal/open-hat voices to
 		 * decay into the 1%-of-peak floor audible_range() looks for. */
 		std::vector<float> y;
-		render_voice(*e.ops, 6.0f, y);
+		render_voice(*e.ops, e.defaults, 6.0f, y);
 
 		auto [start, end] = audible_range(y);
 		float pk = peak_abs(y);
