@@ -79,3 +79,5 @@ app/__pycache__/streamlit_app.cpython-314.pyc
 drum_prototype/cpp_test_drums*/build/
 drum_prototype/cpp_test_drums*/out/
 drum_prototype/cpp_test_drums*/drumtest*
+drum_prototype/loudness_survey/out/
+drum_prototype/loudness_survey/loudness_survey
